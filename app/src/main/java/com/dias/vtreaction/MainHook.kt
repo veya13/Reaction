@@ -64,10 +64,6 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hasText(source: String, sub: String): Boolean {
-        return source.indexOf(sub) >= 0
-    }
-
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != VT_PKG) return
 
@@ -93,8 +89,11 @@ class MainHook : IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(t4fClass, "c", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val arr = param.result as? Array<*> ?: return
-                        if (arr.contains("background")) {
-                            val list = arr.filterIsInstance<String>().toMutableList()
+                        if (arr.any { it == "background" }) {
+                            val list = ArrayList<String>()
+                            for (item in arr) {
+                                if (item is String) list.add(item)
+                            }
                             if (!list.contains("legacyOnlyMe")) {
                                 list.add("legacyOnlyMe")
                                 param.result = list.toTypedArray()
@@ -192,7 +191,7 @@ class MainHook : IXposedHookLoadPackage {
             try {
                 field.isAccessible = true
                 val value = field.get(obj)
-                val fName = field.name.toString()
+                val fName = field.name ?: "field"
                 logOnce("info_$fName", "[VT][AppInfo] $fName = $value")
 
                 if (value is Collection<*>) {
@@ -218,10 +217,10 @@ class MainHook : IXposedHookLoadPackage {
                         field.set(obj, replacement)
                         logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> ${merged.size}")
                     }
-                } else if (value is String && hasText(value, "background") && hasText(value, "autoFraming")) {
+                } else if (value is String && value.indexOf("background") >= 0 && value.indexOf("autoFraming") >= 0) {
                     var updated = value
                     for (extra in EXTRA_FUNC_STRINGS) {
-                        if (!hasText(updated, extra)) {
+                        if (updated.indexOf(extra) < 0) {
                             updated = if (updated.trimEnd().endsWith("]")) {
                                 updated.trimEnd().dropLast(1) + ",\"$extra\"]"
                             } else {
@@ -232,12 +231,6 @@ class MainHook : IXposedHookLoadPackage {
                     if (updated != value) {
                         field.set(obj, updated)
                         logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> $updated")
-                    }
-                } else if (value is Boolean && !value) {
-                    val lower = fName.lowercase()
-                    if (!hasText(lower, "disable") && !hasText(lower, "block") && !hasText(lower, "restrict")) {
-                        field.setBoolean(obj, true)
-                        logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> true")
                     }
                 }
             } catch (_: Throwable) {
