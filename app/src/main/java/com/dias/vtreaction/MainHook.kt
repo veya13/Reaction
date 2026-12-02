@@ -1,7 +1,5 @@
 package com.dias.vtreaction
 
-import android.view.View
-import android.widget.ImageView
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -49,13 +47,6 @@ class MainHook : IXposedHookLoadPackage {
             "legacyOnlyMe",
             "lightup"
         )
-
-        private val TARGET_APPS = setOf(
-            "com.whatsapp",
-            "com.instagram.android",
-            "com.ss.android.ugc.trill",
-            "com.zhiliaoapp.musically"
-        )
     }
 
     private fun logOnce(key: String, msg: String) {
@@ -71,16 +62,6 @@ class MainHook : IXposedHookLoadPackage {
         } catch (_: Throwable) {
             null
         }
-    }
-
-    private fun isAppInternalClass(cls: Class<*>): Boolean {
-        val name: String = cls.name ?: return false
-        if (cls.isPrimitive || cls.isArray || cls.isEnum) return false
-        if (name.startsWith("android.") || name.startsWith("androidx.")) return false
-        if (name.startsWith("java.") || name.startsWith("javax.")) return false
-        if (name.startsWith("kotlin.") || name.startsWith("kotlinx.")) return false
-        if (name.startsWith("com.google.")) return false
-        return true
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -187,256 +168,195 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 3. Hook seluruh kelas pengelola fitur & database (s4.*, f4.*, a4.*, floating.view.h/s)
-        val candidateNames = listOf(
-            "s4.b", "s4.c", "s4.d", "s4.e", "s4.f", "s4.g", "s4.h", "s4.i", "s4.j", "s4.l",
-            "f4.p", "a4.b", "i4.a", "q4.a",
-            "com.samsung.android.vtcamerasettings.floating.view.h",
-            "com.samsung.android.vtcamerasettings.floating.view.s"
-        )
-
-        for (cName in candidateNames) {
-            val clazz = XposedHelpers.findClassIfExists(cName, cl) ?: continue
-            hookCandidateClass(clazz, pkgFuncKeyClass, sevenFuncKeys, booleanKeyClass, sevenBoolKeys)
-        }
-    }
-
-    private fun hookCandidateClass(
-        clazz: Class<*>,
-        pkgFuncKeyClass: Class<*>,
-        sevenFuncKeys: List<Any>,
-        booleanKeyClass: Class<*>,
-        sevenBoolKeys: List<Any>
-    ) {
-        val cName: String = clazz.name ?: return
-        for (method in clazz.declaredMethods) {
-            val mName: String = method.name ?: continue
-            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
-            if (Modifier.isAbstract(method.modifiers)) continue
-
-            try {
-                XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val res = param.result ?: return
-                        val args = param.args
-
-                        // Cek apakah pemanggilan berhubungan dengan WhatsApp/IG/TikTok atau mengembalikan data fitur
-                        var hasTargetPkgArg = false
-                        if (args != null) {
-                            for (a in args) {
-                                if (a is String && a in TARGET_APPS) {
-                                    hasTargetPkgArg = true
-                                }
-                            }
-                        }
-
-                        if (hasTargetPkgArg) {
-                            logOnce("pkgcall_${cName}_$mName", "[VT][PkgCall] $cName.$mName(${args?.toList()}) -> $res")
-                        }
-
-                        // Jika mengembalikan boolean untuk BooleanKey / PackageAllowedFunctionKey
-                        if (res is Boolean && args != null) {
+        // 3. Hook s4.e dan cetak pemanggilnya saat mengecek SETTINGS_SEGMENTATION_MODE_MENU
+        val s4eClass = XposedHelpers.findClassIfExists("s4.e", cl)
+        if (s4eClass != null) {
+            for (method in s4eClass.declaredMethods) {
+                val mName: String = method.name ?: continue
+                if (Modifier.isAbstract(method.modifiers)) continue
+                try {
+                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val args = param.args ?: return
                             for (a in args) {
                                 val eName = enumName(a)
                                 if (eName != null) {
-                                    logOnce("eval_${cName}_${mName}_$eName", "[VT][Eval] $cName.$mName($eName) = $res")
+                                    if (eName == "SETTINGS_SEGMENTATION_MODE_MENU") {
+                                        logStackOnce("caller_s4e_$mName", "Caller of s4.e.$mName")
+                                    }
                                     if (eName in TARGET_BOOLEAN_KEYS || eName in TARGET_FUNC_KEYS) {
-                                        param.result = true
+                                        if (param.result is Boolean) {
+                                            param.result = true
+                                        }
                                     }
                                 }
                             }
                         }
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+        }
 
-                        // Jika mengembalikan Collection (misal List<AllowedAppInfo> atau List<FunctionKey>)
-                        if (res is Collection<*>) {
-                            val merged = LinkedHashSet<Any>()
-                            var isFuncEnum = false
-                            var isBoolEnum = false
-                            var isStrList = false
+        // 4. Bongkar & perluas seluruh isi pengelola fitur per-aplikasi s4.l
+        val s4lClass = XposedHelpers.findClassIfExists("s4.l", cl)
+        if (s4lClass != null) {
+            for (method in s4lClass.declaredMethods) {
+                val mName: String = method.name ?: continue
+                if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
+                if (Modifier.isAbstract(method.modifiers)) continue
 
-                            for (item in res) {
-                                if (item != null) {
-                                    merged.add(item)
-                                    if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
-                                    if (booleanKeyClass.isInstance(item)) isBoolEnum = true
-                                    if (item == "background" || item == "autoFraming") isStrList = true
-                                    if (isAppInternalClass(item.javaClass)) {
-                                        inspectAndPatchEntity(item, pkgFuncKeyClass, sevenFuncKeys)
-                                    }
-                                }
-                            }
-
-                            if (isFuncEnum || isBoolEnum || isStrList) {
-                                if (isFuncEnum) merged.addAll(sevenFuncKeys)
-                                if (isBoolEnum) merged.addAll(sevenBoolKeys)
-                                if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
-                                param.result = if (res is Set<*>) merged else ArrayList(merged)
-                                logOnce("col_${cName}_$mName", "[VT][Col] $cName.$mName -> ${merged.size}")
-                            }
-                        } else if (isAppInternalClass(res.javaClass)) {
-                            // Jika mengembalikan objek DAO atau entitas AllowedAppInfo
-                            inspectAndPatchEntity(res, pkgFuncKeyClass, sevenFuncKeys)
-                            val rClsName: String = res.javaClass.name ?: ""
-                            if (rClsName.startsWith("s4.") || rClsName.startsWith("u4.") || rClsName.startsWith("v4.")) {
-                                hookDaoMethods(res.javaClass, pkgFuncKeyClass, sevenFuncKeys)
-                            }
-                        }
-
-                        // Cek khusus floating.view.h untuk melihat array ImageView[] menu ikon
-                        if (cName.endsWith(".floating.view.h")) {
+                try {
+                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
                             val inst = param.thisObject
                             if (inst != null) {
-                                logFloatingIcons(inst)
+                                inspectAndPatchS4L(
+                                    inst,
+                                    pkgFuncKeyClass,
+                                    sevenFuncKeys,
+                                    booleanKeyClass,
+                                    sevenBoolKeys
+                                )
                             }
-                        }
-                    }
-                })
-            } catch (_: Throwable) {
-            }
-        }
-    }
 
-    private fun hookDaoMethods(
-        daoClass: Class<*>,
-        pkgFuncKeyClass: Class<*>,
-        sevenFuncKeys: List<Any>
-    ) {
-        val dName: String = daoClass.name ?: return
-        if (!loggedKeys.add("hooked_dao_$dName")) return
-        XposedBridge.log("$TAG [VT][DAO] Hooking Room DAO class: $dName")
+                            val args = param.args
+                            val res = param.result
+                            logOnce("s4l_m_$mName", "[VT][S4L] s4.l.$mName(${args?.toList()}) -> $res")
 
-        for (m in daoClass.declaredMethods) {
-            val mName: String = m.name ?: continue
-            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
-            try {
-                XposedBridge.hookMethod(m, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val res = param.result ?: return
-                        logOnce("dao_${dName}_$mName", "[VT][DAOCall] $dName.$mName(${param.args?.toList()}) -> $res")
-                        if (res is Collection<*>) {
-                            for (item in res) {
-                                if (item != null && isAppInternalClass(item.javaClass)) {
-                                    inspectAndPatchEntity(item, pkgFuncKeyClass, sevenFuncKeys)
+                            // Jika method s4.l mengecek apakah PackageAllowedFunctionKey diizinkan
+                            if (res is Boolean && args != null) {
+                                for (a in args) {
+                                    val eName = enumName(a)
+                                    if (eName != null && (eName in TARGET_FUNC_KEYS || eName in TARGET_BOOLEAN_KEYS)) {
+                                        param.result = true
+                                        logOnce("s4l_bool_$eName", "[VT][S4LFix] s4.l.$mName($eName) -> true")
+                                    }
                                 }
                             }
-                        } else if (isAppInternalClass(res.javaClass)) {
-                            inspectAndPatchEntity(res, pkgFuncKeyClass, sevenFuncKeys)
-                        }
-                    }
-                })
-            } catch (_: Throwable) {
-            }
-        }
-    }
 
-    private fun inspectAndPatchEntity(
-        entity: Any,
-        pkgFuncKeyClass: Class<*>,
-        sevenFuncKeys: List<Any>
-    ) {
-        val cls = entity.javaClass
-        val clsName: String = cls.name ?: return
-        val fields = cls.declaredFields
-        if (fields.isEmpty()) return
-
-        var hasPackageField = false
-        var trueBoolCount = 0
-        var falseBoolCount = 0
-
-        for (f in fields) {
-            if (Modifier.isStatic(f.modifiers)) continue
-            try {
-                f.isAccessible = true
-                val v = f.get(entity)
-                if (v is String && (v in TARGET_APPS || v == "com.android.chrome")) {
-                    hasPackageField = true
-                } else if (v is Boolean) {
-                    if (v) trueBoolCount++ else falseBoolCount++
-                }
-            } catch (_: Throwable) {
-            }
-        }
-
-        // Jika objek ini adalah entitas profil aplikasi (punya nama paket atau kombinasi boolean fitur 3 true + beberapa false)
-        if (hasPackageField || (trueBoolCount >= 2 && falseBoolCount >= 2)) {
-            for (f in fields) {
-                if (Modifier.isStatic(f.modifiers)) continue
-                try {
-                    f.isAccessible = true
-                    val fName: String = f.name ?: "f"
-                    val v = f.get(entity)
-                    logOnce("ent_${clsName}_$fName", "[VT][Entity] $clsName.$fName = $v")
-
-                    if (v is Boolean && !v) {
-                        val lower: String = fName.lowercase()
-                        if (lower.indexOf("disable") < 0 && lower.indexOf("block") < 0 && lower.indexOf("black") < 0) {
-                            f.setBoolean(entity, true)
-                            logOnce("entfix_${clsName}_$fName", "[VT][EntityFix] $clsName.$fName -> true")
-                        }
-                    } else if (v is String && v.indexOf("background") >= 0 && v.indexOf("autoFraming") >= 0) {
-                        var updated: String = v
-                        for (extra in EXTRA_FUNC_STRINGS) {
-                            if (updated.indexOf(extra) < 0) {
-                                val trimmed: String = updated.trim()
-                                updated = if (trimmed.endsWith("]")) {
-                                    trimmed.substring(0, trimmed.length - 1) + ",\"$extra\"]"
-                                } else {
-                                    "$updated,$extra"
+                            // Jika method s4.l mengembalikan Collection fitur atau nama fitur
+                            if (res is Collection<*>) {
+                                val merged = LinkedHashSet<Any>()
+                                var isFuncEnum = false
+                                var isBoolEnum = false
+                                var isStrList = false
+                                for (item in res) {
+                                    if (item != null) {
+                                        merged.add(item)
+                                        if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
+                                        if (booleanKeyClass.isInstance(item)) isBoolEnum = true
+                                        if (item == "background" || item == "autoFraming") isStrList = true
+                                    }
+                                }
+                                if (isFuncEnum || isBoolEnum || isStrList) {
+                                    if (isFuncEnum) merged.addAll(sevenFuncKeys)
+                                    if (isBoolEnum) merged.addAll(sevenBoolKeys)
+                                    if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
+                                    param.result = if (res is Set<*>) merged else ArrayList(merged)
+                                    logOnce("s4l_col_$mName", "[VT][S4LFix] s4.l.$mName -> ${merged.size} items")
                                 }
                             }
                         }
-                        if (updated != v) {
-                            f.set(entity, updated)
-                            logOnce("entfix_${clsName}_$fName", "[VT][EntityFix] $clsName.$fName -> $updated")
-                        }
-                    } else if (v is Collection<*>) {
-                        val merged = LinkedHashSet<Any>()
-                        var isFuncEnum = false
-                        var isStrList = false
-                        for (item in v) {
-                            if (item != null) {
-                                merged.add(item)
-                                if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
-                                if (item == "background" || item == "autoFraming") isStrList = true
-                            }
-                        }
-                        if (isFuncEnum || isStrList) {
-                            if (isFuncEnum) merged.addAll(sevenFuncKeys)
-                            if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
-                            val replacement: Any = if (v is Set<*>) merged else ArrayList(merged)
-                            f.set(entity, replacement)
-                            logOnce("entfix_${clsName}_$fName", "[VT][EntityFix] $clsName.$fName -> ${merged.size}")
-                        }
-                    }
+                    })
                 } catch (_: Throwable) {
                 }
             }
         }
     }
 
-    private fun logFloatingIcons(hObj: Any) {
-        for (f in hObj.javaClass.declaredFields) {
+    private fun inspectAndPatchS4L(
+        s4lObj: Any,
+        pkgFuncKeyClass: Class<*>,
+        sevenFuncKeys: List<Any>,
+        booleanKeyClass: Class<*>,
+        sevenBoolKeys: List<Any>
+    ) {
+        for (f in s4lObj.javaClass.declaredFields) {
             if (Modifier.isStatic(f.modifiers)) continue
             try {
                 f.isAccessible = true
-                val v = f.get(hObj)
-                if (v is Array<*>) {
-                    val fName: String = f.name ?: "arr"
-                    val summary = StringBuilder()
-                    for (i in v.indices) {
-                        val el = v[i]
-                        if (el is ImageView) {
-                            val vis = el.visibility
-                            val desc = el.contentDescription
-                            summary.append("[$i:vis=$vis,desc=$desc] ")
+                val fName: String = f.name ?: "f"
+                val v = f.get(s4lObj) ?: continue
+                logOnce("s4l_fld_$fName", "[VT][S4LField] s4.l.$fName (${v.javaClass.simpleName}) = $v")
+
+                if (v is Map<*, *>) {
+                    @Suppress("UNCHECKED_CAST")
+                    val mutableMap = v as? MutableMap<Any?, Any?> ?: continue
+                    var patchedCount = 0
+                    for ((k, mapVal) in mutableMap.entries.toList()) {
+                        // Kasus 1: Map<PackageAllowedFunctionKey, Boolean>
+                        if (k != null && pkgFuncKeyClass.isInstance(k) && mapVal is Boolean && !mapVal) {
+                            val kName = enumName(k)
+                            if (kName != null && kName in TARGET_FUNC_KEYS) {
+                                mutableMap[k] = true
+                                patchedCount++
+                            }
+                        }
+                        // Kasus 2: Map<String, Collection<PackageAllowedFunctionKey>>
+                        if (mapVal is Collection<*>) {
+                            val merged = LinkedHashSet<Any>()
+                            var isFuncEnum = false
+                            var isStrList = false
+                            for (item in mapVal) {
+                                if (item != null) {
+                                    merged.add(item)
+                                    if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
+                                    if (item == "background" || item == "autoFraming") isStrList = true
+                                }
+                            }
+                            if (isFuncEnum || isStrList) {
+                                if (isFuncEnum) merged.addAll(sevenFuncKeys)
+                                if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
+                                mutableMap[k] = if (mapVal is Set<*>) merged else ArrayList(merged)
+                                patchedCount++
+                            }
                         }
                     }
-                    if (summary.isNotEmpty()) {
-                        logOnce("h_icons_$fName", "[VT][Icons] floating.view.h.$fName -> $summary")
+                    if (patchedCount > 0) {
+                        logOnce("s4l_mapfix_$fName", "[VT][S4LFix] Patched Map s4.l.$fName ($patchedCount entries)")
+                    }
+                } else if (v is Collection<*>) {
+                    val merged = LinkedHashSet<Any>()
+                    var isFuncEnum = false
+                    var isBoolEnum = false
+                    var isStrList = false
+                    for (item in v) {
+                        if (item != null) {
+                            merged.add(item)
+                            if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
+                            if (booleanKeyClass.isInstance(item)) isBoolEnum = true
+                            if (item == "background" || item == "autoFraming") isStrList = true
+                        }
+                    }
+                    if (isFuncEnum || isBoolEnum || isStrList) {
+                        if (isFuncEnum) merged.addAll(sevenFuncKeys)
+                        if (isBoolEnum) merged.addAll(sevenBoolKeys)
+                        if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
+                        val replacement: Any = if (v is Set<*>) merged else ArrayList(merged)
+                        f.set(s4lObj, replacement)
+                        logOnce("s4l_colfix_$fName", "[VT][S4LFix] Patched Collection s4.l.$fName -> ${merged.size}")
                     }
                 }
             } catch (_: Throwable) {
             }
         }
+    }
+
+    private fun logStackOnce(key: String, label: String) {
+        if (!loggedKeys.add(key)) return
+        val stack = Thread.currentThread().stackTrace
+        val sb = StringBuilder("$TAG [VT][Stack] $label:\n")
+        var count = 0
+        for (el in stack) {
+            val cls: String = el.className ?: continue
+            if (cls.startsWith("dalvik.") || cls.startsWith("java.") || cls.startsWith("de.robv.") || cls.startsWith("com.dias.")) {
+                continue
+            }
+            sb.append("   at $cls.${el.methodName}(${el.fileName}:${el.lineNumber})\n")
+            count++
+            if (count >= 8) break
+        }
+        XposedBridge.log(sb.toString())
     }
 }
