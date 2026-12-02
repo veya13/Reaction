@@ -1,39 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="xposed_scope">
-        <!-- Core System & Samsung Services -->
+        <!-- Core System & Samsung Video Effects -->
         <item>android</item>
         <item>com.android.systemui</item>
         <item>com.samsung.android.vtcamerasettings</item>
-        <item>com.samsung.android.incallui</item>
-        <item>com.sec.android.app.camera</item>
 
-        <!-- Messaging & Video Call -->
+        <!-- Target Apps: WhatsApp, Instagram, TikTok -->
         <item>com.whatsapp</item>
-        <item>com.whatsapp.w4b</item>
-        <item>org.telegram.messenger</item>
-        <item>org.telegram.messenger.web</item>
-        <item>org.thunderdog.challegram</item>
-        <item>com.facebook.orca</item>
-        <item>jp.naver.line.android</item>
-        <item>com.viber.voip</item>
-        <item>com.discord</item>
-
-        <!-- Meeting & Conferencing -->
-        <item>us.zoom.videomeetings</item>
-        <item>com.google.android.apps.tachyon</item>
-        <item>com.google.android.apps.meetings</item>
-        <item>com.microsoft.teams</item>
-
-        <!-- Social Media & Live Streaming -->
         <item>com.instagram.android</item>
-        <item>com.facebook.katana</item>
-        <item>com.facebook.lite</item>
         <item>com.ss.android.ugc.trill</item>
         <item>com.zhiliaoapp.musically</item>
-        <item>com.snapchat.android</item>
-        <item>sg.bigo.live</item>
-        <item>com.shopee.id</item>
-        <item>com.tokopedia.tkpd</item>
     </string-array>
 </resources>
