@@ -77,11 +77,33 @@ class MainHook : IXposedHookLoadPackage {
         val s4eClass = XposedHelpers.findClassIfExists("s4.e", cl)
         val t4fClass = XposedHelpers.findClassIfExists("t4.f", cl)
 
-        val sevenBoolKeys = booleanKeyClass.enumConstants?.filter { enumName(it) in TARGET_BOOLEAN_KEYS }.orEmpty()
-        val onlyMeBoolKey = sevenBoolKeys.firstOrNull { enumName(it) == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU" }
+        val sevenBoolKeys = ArrayList<Any>()
+        var onlyMeBoolKey: Any? = null
+        booleanKeyClass.enumConstants?.forEach { item ->
+            if (item != null) {
+                val n = enumName(item)
+                if (n != null && n in TARGET_BOOLEAN_KEYS) {
+                    sevenBoolKeys.add(item)
+                    if (n == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU") {
+                        onlyMeBoolKey = item
+                    }
+                }
+            }
+        }
 
-        val sevenFuncKeys = pkgFuncKeyClass.enumConstants?.filter { enumName(it) in TARGET_FUNC_KEYS }.orEmpty()
-        val onlyMeFuncKey = sevenFuncKeys.firstOrNull { enumName(it) == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME" }
+        val sevenFuncKeys = ArrayList<Any>()
+        var onlyMeFuncKey: Any? = null
+        pkgFuncKeyClass.enumConstants?.forEach { item ->
+            if (item != null) {
+                val n = enumName(item)
+                if (n != null && n in TARGET_FUNC_KEYS) {
+                    sevenFuncKeys.add(item)
+                    if (n == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME") {
+                        onlyMeFuncKey = item
+                    }
+                }
+            }
+        }
 
         // 1. Tambahkan "legacyOnlyMe" ke t4.f.c
         if (t4fClass != null) {
@@ -121,17 +143,19 @@ class MainHook : IXposedHookLoadPackage {
 
                     val target = param.thisObject ?: return
                     if (!injectingOnlyMe) {
-                        if (keyName == "SETTINGS_LIGHT_UP_MODE_MENU" && onlyMeBoolKey != null) {
+                        val bKey = onlyMeBoolKey
+                        val fKey = onlyMeFuncKey
+                        if (keyName == "SETTINGS_LIGHT_UP_MODE_MENU" && bKey != null) {
                             injectingOnlyMe = true
                             try {
-                                XposedHelpers.callMethod(target, "accept", onlyMeBoolKey, true)
+                                XposedHelpers.callMethod(target, "accept", bKey, true)
                             } catch (_: Throwable) {
                             }
                             injectingOnlyMe = false
-                        } else if (keyName == "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP" && onlyMeFuncKey != null) {
+                        } else if (keyName == "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP" && fKey != null) {
                             injectingOnlyMe = true
                             try {
-                                XposedHelpers.callMethod(target, "accept", onlyMeFuncKey, true)
+                                XposedHelpers.callMethod(target, "accept", fKey, true)
                             } catch (_: Throwable) {
                             }
                             injectingOnlyMe = false
