@@ -6,6 +6,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.reflect.Modifier
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 class MainHook : IXposedHookLoadPackage {
@@ -64,6 +65,19 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun appendFeatureToString(raw: String, extra: String): String {
+        if (raw.indexOf(extra) >= 0) return raw
+        val trimmed = raw.trim()
+        return if (trimmed.endsWith("]")) {
+            val prefix = trimmed.substring(0, trimmed.length - 1)
+            "$prefix,\"$extra\"]"
+        } else if (trimmed.isEmpty()) {
+            extra
+        } else {
+            "$trimmed,$extra"
+        }
+    }
+
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != VT_PKG) return
 
@@ -76,6 +90,7 @@ class MainHook : IXposedHookLoadPackage {
         val s4cClass = XposedHelpers.findClassIfExists("s4.c", cl)
         val s4eClass = XposedHelpers.findClassIfExists("s4.e", cl)
         val t4fClass = XposedHelpers.findClassIfExists("t4.f", cl)
+        val r4eClass = XposedHelpers.findClassIfExists("r4.e", cl)
 
         val sevenBoolKeys = ArrayList<Any>()
         var onlyMeBoolKey: Any? = null
@@ -166,20 +181,69 @@ class MainHook : IXposedHookLoadPackage {
         } catch (_: Throwable) {
         }
 
-        // 3. Perluas profil aplikasi dari database (i4.b) pada s4.c.accept
+        // 3. Tembus ke dalam objek i4.b -> r4.e pada s4.c.accept
         if (s4cClass != null) {
             try {
                 XposedBridge.hookAllMethods(s4cClass, "accept", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val appInfo = param.args?.firstOrNull() ?: return
-                        patchAppInfo(appInfo, pkgFuncKeyClass, sevenFuncKeys, booleanKeyClass, sevenBoolKeys)
+                        val wrapper = param.args?.firstOrNull() ?: return
+                        val visited = IdentityHashMap<Any, Boolean>()
+                        patchRecursive(
+                            wrapper,
+                            0,
+                            visited,
+                            pkgFuncKeyClass,
+                            sevenFuncKeys,
+                            booleanKeyClass,
+                            sevenBoolKeys
+                        )
                     }
                 })
             } catch (_: Throwable) {
             }
         }
 
-        // 4. Pastikan evaluator s4.e mengembalikan true
+        // 4. Hook getter pada r4.e untuk membuka daftar fitur yang dibaca dari database
+        if (r4eClass != null) {
+            for (method in r4eClass.declaredMethods) {
+                val mName = method.name
+                if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
+                try {
+                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val res = param.result
+                            logOnce("r4e_m_$mName", "[VT][R4EMethod] r4.e.$mName() = $res")
+                            if (res is Collection<*>) {
+                                val merged = LinkedHashSet<Any>()
+                                var isFuncEnum = false
+                                var isStrList = false
+                                for (item in res) {
+                                    if (item != null) {
+                                        merged.add(item)
+                                        if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
+                                        if (item == "background" || item == "autoFraming") isStrList = true
+                                    }
+                                }
+                                if (isFuncEnum || isStrList) {
+                                    if (isFuncEnum) merged.addAll(sevenFuncKeys)
+                                    if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
+                                    param.result = if (res is Set<*>) merged else ArrayList(merged)
+                                }
+                            } else if (res is String && res.indexOf("background") >= 0 && res.indexOf("autoFraming") >= 0) {
+                                var updated: String = res
+                                for (extra in EXTRA_FUNC_STRINGS) {
+                                    updated = appendFeatureToString(updated, extra)
+                                }
+                                param.result = updated
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        // 5. Pastikan evaluator s4.e mengembalikan true
         if (s4eClass != null) {
             for (method in s4eClass.declaredMethods) {
                 val ret = method.returnType
@@ -203,20 +267,25 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun patchAppInfo(
+    private fun patchRecursive(
         obj: Any,
+        depth: Int,
+        visited: IdentityHashMap<Any, Boolean>,
         pkgFuncKeyClass: Class<*>,
         sevenFuncKeys: List<Any>,
         booleanKeyClass: Class<*>,
         sevenBoolKeys: List<Any>
     ) {
+        if (depth > 3 || visited.put(obj, java.lang.Boolean.TRUE) != null) return
+
+        val clsName = obj.javaClass.name
         for (field in obj.javaClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers)) continue
             try {
                 field.isAccessible = true
-                val value = field.get(obj)
-                val fName: String = field.name ?: "field"
-                logOnce("info_$fName", "[VT][AppInfo] $fName = $value")
+                val value = field.get(obj) ?: continue
+                val fName = field.name ?: "field"
+                logOnce("fld_${clsName}_$fName", "[VT][ObjField] $clsName.$fName (${value.javaClass.simpleName}) = $value")
 
                 if (value is Collection<*>) {
                     val merged = LinkedHashSet<Any>()
@@ -239,26 +308,48 @@ class MainHook : IXposedHookLoadPackage {
                         if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
                         val replacement: Any = if (value is Set<*>) merged else ArrayList(merged)
                         field.set(obj, replacement)
-                        logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> ${merged.size}")
+                        logOnce("fix_${clsName}_$fName", "[VT][ObjFix] $clsName.$fName -> ${merged.size}")
                     }
                 } else if (value is String) {
                     val strVal: String = value
-                    if (strVal.contains("background") && strVal.contains("autoFraming")) {
+                    if (strVal.indexOf("background") >= 0 && strVal.indexOf("autoFraming") >= 0) {
                         var updated: String = strVal
                         for (extra in EXTRA_FUNC_STRINGS) {
-                            if (!updated.contains(extra)) {
-                                val trimmed: String = updated.trimEnd()
-                                updated = if (trimmed.endsWith("]")) {
-                                    trimmed.dropLast(1) + ",\"$extra\"]"
-                                } else {
-                                    "$updated,$extra"
-                                }
-                            }
+                            updated = appendFeatureToString(updated, extra)
                         }
                         if (updated != strVal) {
                             field.set(obj, updated)
-                            logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> $updated")
+                            logOnce("fix_${clsName}_$fName", "[VT][ObjFix] $clsName.$fName -> $updated")
                         }
+                    }
+                } else if (value is Boolean) {
+                    if (!value && depth > 0) {
+                        val lower = fName.lowercase()
+                        if (lower.indexOf("disable") < 0 && lower.indexOf("block") < 0 && lower.indexOf("restrict") < 0) {
+                            field.setBoolean(obj, true)
+                            logOnce("fix_${clsName}_$fName", "[VT][ObjFix] $clsName.$fName -> true")
+                        }
+                    }
+                } else if (!value.javaClass.isPrimitive &&
+                    value !is Number &&
+                    value !is Map<*, *> &&
+                    !value.javaClass.isEnum
+                ) {
+                    val vPkg = value.javaClass.name
+                    if (vPkg.indexOf("android.") != 0 &&
+                        vPkg.indexOf("androidx.") != 0 &&
+                        vPkg.indexOf("java.") != 0 &&
+                        vPkg.indexOf("kotlin.") != 0
+                    ) {
+                        patchRecursive(
+                            value,
+                            depth + 1,
+                            visited,
+                            pkgFuncKeyClass,
+                            sevenFuncKeys,
+                            booleanKeyClass,
+                            sevenBoolKeys
+                        )
                     }
                 }
             } catch (_: Throwable) {
