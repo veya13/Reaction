@@ -128,26 +128,16 @@ class MainHook : IXposedHookLoadPackage {
                     if (!injectingOnlyMe) {
                         if (keyName == "SETTINGS_LIGHT_UP_MODE_MENU" && onlyMeBoolKey != null) {
                             injectingOnlyMe = true
-                            try {
-                                XposedBridge.invokeOriginalMethod(
-                                    param.method,
-                                    param.thisObject,
-                                    arrayOf(onlyMeBoolKey, true)
-                                )
-                            } finally {
-                                injectingOnlyMe = false
+                            runCatching {
+                                XposedHelpers.callMethod(param.thisObject, "accept", onlyMeBoolKey, true)
                             }
+                            injectingOnlyMe = false
                         } else if (keyName == "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP" && onlyMeFuncKey != null) {
                             injectingOnlyMe = true
-                            try {
-                                XposedBridge.invokeOriginalMethod(
-                                    param.method,
-                                    param.thisObject,
-                                    arrayOf(onlyMeFuncKey, true)
-                                )
-                            } finally {
-                                injectingOnlyMe = false
+                            runCatching {
+                                XposedHelpers.callMethod(param.thisObject, "accept", onlyMeFuncKey, true)
                             }
+                            injectingOnlyMe = false
                         }
                     }
                 }
@@ -169,11 +159,11 @@ class MainHook : IXposedHookLoadPackage {
                         )
                     }
                 })
-                XposedBridge.log("$TAG [VT] Hooked s4.c.accept (AllowedAppInfo override)")
+                XposedBridge.log("$TAG [VT] Hooked s4.c.accept")
             }
         }
 
-        // 4. Pastikan evaluator s4.e mengembalikan true dan catat kunci yang dibaca UI
+        // 4. Pastikan evaluator s4.e mengembalikan true
         if (s4eClass != null) {
             for (method in s4eClass.declaredMethods) {
                 val ret = method.returnType
@@ -221,51 +211,45 @@ class MainHook : IXposedHookLoadPackage {
                     "[VT][AppInfo] ${targetClass.name}.${field.name} (${field.type.simpleName}) = $value"
                 )
 
-                when (value) {
-                    is Collection<*> -> {
-                        if (value.any { pkgFuncKeyClass.isInstance(it) }) {
-                            val merged = LinkedHashSet<Any>(value.filterNotNull())
-                            merged.addAll(sevenFuncKeys)
-                            field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
-                            logOnce("fix_col_f_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
-                        } else if (value.any { booleanKeyClass.isInstance(it) }) {
-                            val merged = LinkedHashSet<Any>(value.filterNotNull())
-                            merged.addAll(sevenBoolKeys)
-                            field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
-                            logOnce("fix_col_b_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
-                        } else if (value.any { it == "background" || it == "autoFraming" }) {
-                            val merged = LinkedHashSet<Any>(value.filterNotNull())
-                            merged.addAll(EXTRA_FUNC_STRINGS)
-                            field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
-                            logOnce("fix_col_s_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> $merged")
-                        }
+                if (value is Collection<*>) {
+                    if (value.any { pkgFuncKeyClass.isInstance(it) }) {
+                        val merged = LinkedHashSet<Any>(value.filterNotNull())
+                        merged.addAll(sevenFuncKeys)
+                        field.set(obj, if (value is Set<*>) merged else ArrayList(merged))
+                        logOnce("fix_col_f_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size}")
+                    } else if (value.any { booleanKeyClass.isInstance(it) }) {
+                        val merged = LinkedHashSet<Any>(value.filterNotNull())
+                        merged.addAll(sevenBoolKeys)
+                        field.set(obj, if (value is Set<*>) merged else ArrayList(merged))
+                        logOnce("fix_col_b_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size}")
+                    } else if (value.any { it == "background" || it == "autoFraming" }) {
+                        val merged = LinkedHashSet<Any>(value.filterNotNull())
+                        merged.addAll(EXTRA_FUNC_STRINGS)
+                        field.set(obj, if (value is Set<*>) merged else ArrayList(merged))
+                        logOnce("fix_col_s_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> $merged")
                     }
-
-                    is String -> {
-                        if (value.contains("background") && value.contains("autoFraming")) {
-                            var updated = value
-                            for (extra in EXTRA_FUNC_STRINGS) {
-                                if (!updated.contains(extra)) {
-                                    updated = if (updated.trimEnd().endsWith("]")) {
-                                        updated.trimEnd().dropLast(1) + ",\"$extra\"]"
-                                    } else {
-                                        "$updated,$extra"
-                                    }
+                } else if (value is String) {
+                    if (value.contains("background") && value.contains("autoFraming")) {
+                        var updated = value
+                        for (extra in EXTRA_FUNC_STRINGS) {
+                            if (!updated.contains(extra)) {
+                                updated = if (updated.trimEnd().endsWith("]")) {
+                                    updated.trimEnd().dropLast(1) + ",\"$extra\"]"
+                                } else {
+                                    "$updated,$extra"
                                 }
                             }
-                            if (updated != value) {
-                                field.set(obj, updated)
-                                logOnce("fix_str_${field.name}", "[VT][AppInfoFix] Updated ${field.name} -> $updated")
-                            }
+                        }
+                        if (updated != value) {
+                            field.set(obj, updated)
+                            logOnce("fix_str_${field.name}", "[VT][AppInfoFix] Updated ${field.name} -> $updated")
                         }
                     }
-
-                    is Boolean -> {
-                        val lower = field.name.lowercase()
-                        if (!value && !lower.contains("disable") && !lower.contains("block") && !lower.contains("restrict")) {
-                            field.setBoolean(obj, true)
-                            logOnce("fix_bool_${field.name}", "[VT][AppInfoFix] Flipped ${field.name} -> true")
-                        }
+                } else if (value is Boolean) {
+                    val lower = field.name.lowercase()
+                    if (!value && !lower.contains("disable") && !lower.contains("block") && !lower.contains("restrict")) {
+                        field.setBoolean(obj, true)
+                        logOnce("fix_bool_${field.name}", "[VT][AppInfoFix] Flipped ${field.name} -> true")
                     }
                 }
             }
