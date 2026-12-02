@@ -6,7 +6,6 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import java.lang.reflect.Array as JavaArray
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
@@ -29,7 +28,6 @@ class MainHook : IXposedHookLoadPackage {
             "com.zhiliaoapp.musically"
         )
 
-        // 7 menu: Background, Face, Color tone, Auto framing, Reaction, Show me only, Light up
         private val DESIRED_SEVEN_FUNC_KEYS = setOf(
             "PACKAGE_AVAILABLE_FUNCTION_BACKGROUND",
             "PACKAGE_AVAILABLE_FUNCTION_BEAUTY",
@@ -38,6 +36,16 @@ class MainHook : IXposedHookLoadPackage {
             "PACKAGE_AVAILABLE_FUNCTION_REACTION",
             "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME",
             "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP"
+        )
+
+        private val DESIRED_FUNC_STRINGS = listOf(
+            "background",
+            "beauty",
+            "colorTone",
+            "autoFraming",
+            "reaction",
+            "legacyOnlyMe",
+            "lightup"
         )
 
         private val TARGET_BOOLEAN_KEYS = setOf(
@@ -79,11 +87,11 @@ class MainHook : IXposedHookLoadPackage {
         if (lpparam.packageName != VT_PKG) return
 
         XposedBridge.log("$TAG >>> VT Camera Process Started <<<")
-        hookObfuscatedFeatureEvaluators(lpparam)
+        hookFeatureManagerAndCallers(lpparam)
     }
 
     @Suppress("DEPRECATION")
-    private fun hookObfuscatedFeatureEvaluators(lpparam: XC_LoadPackage.LoadPackageParam) {
+    private fun hookFeatureManagerAndCallers(lpparam: XC_LoadPackage.LoadPackageParam) {
         val booleanKeyClass = XposedHelpers.findClassIfExists(BOOLEAN_KEY_CLASS, lpparam.classLoader)
         val pkgFuncKeyClass = XposedHelpers.findClassIfExists(PKG_FUNC_ENUM, lpparam.classLoader)
 
@@ -92,30 +100,21 @@ class MainHook : IXposedHookLoadPackage {
             return
         }
 
-        val allBoolConstants = booleanKeyClass.enumConstants?.filterIsInstance<Enum<*>>().orEmpty()
-        val targetBoolEnums = allBoolConstants.filter { it.name in TARGET_BOOLEAN_KEYS }
-
         val allFuncConstants = pkgFuncKeyClass.enumConstants?.filterIsInstance<Enum<*>>().orEmpty()
         val sevenDesiredKeys = allFuncConstants.filter { it.name in DESIRED_SEVEN_FUNC_KEYS }
 
-        // Hook method internal pada BooleanKey jika nilainya disimpan sebagai field di dalam Enum
-        for (method in booleanKeyClass.declaredMethods) {
-            if (method.name in IGNORED_METHODS || Modifier.isStatic(method.modifiers)) continue
-            val ret = method.returnType
-            if (method.parameterTypes.isEmpty() &&
-                (ret == Boolean::class.javaPrimitiveType || ret == Boolean::class.java)
-            ) {
+        // Pantau panggilan lookup ke PackageAllowedFunctionKey (read-only) untuk melihat sumber daftar fungsi
+        for (method in pkgFuncKeyClass.declaredMethods) {
+            if (method.name in IGNORED_METHODS) continue
+            if (method.parameterTypes.size == 1 && method.parameterTypes[0] == String::class.java) {
                 runCatching {
                     XposedBridge.hookMethod(method, object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
-                            val keyEnum = param.thisObject as? Enum<*> ?: return
+                            val arg = param.args[0] as? String ?: return
                             logOnce(
-                                "bkey_self_${method.name}_${keyEnum.name}",
-                                "[VT][BKeySelf] ${keyEnum.name}.${method.name}() = ${param.result}"
+                                "fkey_lookup_$arg",
+                                "[VT][FKeyLookup] PackageAllowedFunctionKey.${method.name}($arg) -> ${param.result}"
                             )
-                            if (keyEnum.name in TARGET_BOOLEAN_KEYS) {
-                                param.result = true
-                            }
                         }
                     })
                 }
@@ -142,9 +141,7 @@ class MainHook : IXposedHookLoadPackage {
                 dexFile.close()
             }
 
-            var bKeyHooks = 0
-            var fKeyHooks = 0
-            var colHooks = 0
+            var featurePkgName: String? = null
 
             for (clazz in allAppClasses) {
                 if (clazz == booleanKeyClass || clazz == pkgFuncKeyClass) continue
@@ -158,9 +155,10 @@ class MainHook : IXposedHookLoadPackage {
                     val isBoolReturn = retType == Boolean::class.javaPrimitiveType ||
                         retType == Boolean::class.java
 
-                    // 1. Hook SEMUA method (termasuk di paket pendek hasil R8) yang menerima BooleanKey & mengembalikan boolean
+                    // 1. Hook evaluator BooleanKey (s4.e.c) dan rekam caller stack trace-nya
                     val bKeyIdx = params.indexOf(booleanKeyClass)
                     if (bKeyIdx >= 0 && isBoolReturn) {
+                        featurePkgName = clazz.`package`?.name
                         runCatching {
                             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                                 override fun afterHookedMethod(param: MethodHookParam) {
@@ -169,36 +167,28 @@ class MainHook : IXposedHookLoadPackage {
                                         "bkey_${clazz.name}_${mName}_${keyEnum.name}",
                                         "[VT][BKey] ${clazz.name}.$mName(${keyEnum.name}) orig=${param.result}"
                                     )
+                                    logOnce("caller_trace_${clazz.name}_$mName", buildString {
+                                        append("[VT][Caller] Stack for ${clazz.name}.$mName:\n")
+                                        Throwable().stackTrace
+                                            .filter {
+                                                !it.className.startsWith("de.robv.") &&
+                                                    !it.className.startsWith("java.") &&
+                                                    !it.className.startsWith("android.") &&
+                                                    !it.className.startsWith("com.android.") &&
+                                                    !it.className.startsWith("com.dias.")
+                                            }
+                                            .take(8)
+                                            .forEach { append("    at ${it.className}.${it.methodName}(${it.fileName}:${it.lineNumber})\n") }
+                                    })
                                     if (keyEnum.name in TARGET_BOOLEAN_KEYS) {
                                         param.result = true
                                     }
                                 }
                             })
-                            bKeyHooks++
                         }
                     }
 
-                    // 2. Hook SEMUA method yang menerima PackageAllowedFunctionKey & mengembalikan boolean
-                    val fKeyIdx = params.indexOf(pkgFuncKeyClass)
-                    if (fKeyIdx >= 0 && isBoolReturn) {
-                        runCatching {
-                            XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                                override fun afterHookedMethod(param: MethodHookParam) {
-                                    val funcEnum = param.args.getOrNull(fKeyIdx) as? Enum<*> ?: return
-                                    logOnce(
-                                        "fkey_${clazz.name}_${mName}_${funcEnum.name}",
-                                        "[VT][FKey] ${clazz.name}.$mName(${funcEnum.name}) orig=${param.result}"
-                                    )
-                                    if (funcEnum.name in DESIRED_SEVEN_FUNC_KEYS) {
-                                        param.result = true
-                                    }
-                                }
-                            })
-                            fKeyHooks++
-                        }
-                    }
-
-                    // 3. Sisipkan ke-7 kunci fungsi / BooleanKey ke Collection (List/Set) yang dikembalikan
+                    // 2. Tangkap Collection<String> atau Collection<Enum> yang berisi daftar efek ("background", "autoFraming", "beauty")
                     if (Collection::class.java.isAssignableFrom(retType)) {
                         runCatching {
                             XposedBridge.hookMethod(method, object : XC_MethodHook() {
@@ -214,42 +204,61 @@ class MainHook : IXposedHookLoadPackage {
                                             "col_fkey_${clazz.name}_$mName",
                                             "[VT][ColFKey] ${clazz.name}.$mName -> ${merged.size}"
                                         )
-                                    } else if (res.any { booleanKeyClass.isInstance(it) }) {
+                                    } else if (res.contains("background") || res.contains("autoFraming") || res.contains("beauty")) {
                                         val merged = LinkedHashSet<Any>(res.filterNotNull())
-                                        merged.addAll(targetBoolEnums)
+                                        merged.addAll(DESIRED_FUNC_STRINGS)
                                         param.result = if (res is Set<*>) merged else ArrayList(merged)
                                         logOnce(
-                                            "col_bkey_${clazz.name}_$mName",
-                                            "[VT][ColBKey] ${clazz.name}.$mName -> ${merged.size}"
+                                            "col_str_${clazz.name}_$mName",
+                                            "[VT][ColStr] ${clazz.name}.$mName -> $merged"
                                         )
                                     }
                                 }
                             })
-                            colHooks++
                         }
                     }
 
-                    // 4. Sisipkan ke-7 kunci fungsi ke Array PackageAllowedFunctionKey[]
-                    if (retType.isArray && retType.componentType == pkgFuncKeyClass) {
+                    // 3. Tangkap String[] atau Object[] yang berisi daftar efek
+                    if (retType.isArray && !retType.componentType!!.isPrimitive) {
                         runCatching {
                             XposedBridge.hookMethod(method, object : XC_MethodHook() {
                                 override fun afterHookedMethod(param: MethodHookParam) {
                                     val arr = param.result as? Array<*> ?: return
-                                    val merged = LinkedHashSet<Any>(arr.filterNotNull())
-                                    merged.addAll(sevenDesiredKeys)
-                                    val newArr = JavaArray.newInstance(pkgFuncKeyClass, merged.size) as Array<Any?>
-                                    merged.forEachIndexed { idx, item -> newArr[idx] = item }
-                                    param.result = newArr
-                                    logOnce(
-                                        "arr_fkey_${clazz.name}_$mName",
-                                        "[VT][ArrFKey] ${clazz.name}.$mName -> ${merged.size}"
-                                    )
+                                    if (arr.isEmpty()) return
+
+                                    if (arr.any { pkgFuncKeyClass.isInstance(it) }) {
+                                        val merged = LinkedHashSet<Any>(arr.filterNotNull())
+                                        merged.addAll(sevenDesiredKeys)
+                                        val newArr = java.lang.reflect.Array.newInstance(
+                                            retType.componentType!!,
+                                            merged.size
+                                        ) as Array<Any?>
+                                        merged.forEachIndexed { idx, item -> newArr[idx] = item }
+                                        param.result = newArr
+                                        logOnce(
+                                            "arr_enum_${clazz.name}_$mName",
+                                            "[VT][ArrEnum] ${clazz.name}.$mName -> ${merged.size}"
+                                        )
+                                    } else if (arr.contains("background") || arr.contains("autoFraming")) {
+                                        val merged = LinkedHashSet<Any>(arr.filterNotNull())
+                                        merged.addAll(DESIRED_FUNC_STRINGS)
+                                        val newArr = java.lang.reflect.Array.newInstance(
+                                            retType.componentType!!,
+                                            merged.size
+                                        ) as Array<Any?>
+                                        merged.forEachIndexed { idx, item -> newArr[idx] = item }
+                                        param.result = newArr
+                                        logOnce(
+                                            "arr_str_${clazz.name}_$mName",
+                                            "[VT][ArrStr] ${clazz.name}.$mName -> $merged"
+                                        )
+                                    }
                                 }
                             })
                         }
                     }
 
-                    // 5. Sisipkan ke-7 kunci fungsi ke Map per-paket (WhatsApp, Instagram, TikTok)
+                    // 4. Tangkap Map konfigurasi paket (WhatsApp, Instagram, TikTok)
                     if (Map::class.java.isAssignableFrom(retType)) {
                         runCatching {
                             XposedBridge.hookMethod(method, object : XC_MethodHook() {
@@ -258,34 +267,18 @@ class MainHook : IXposedHookLoadPackage {
                                     if (map.isEmpty()) return
 
                                     val hasTargetPkgKey = map.keys.any { it is String && it in TARGET_APPS }
-                                    val hasFuncKeyVal = map.values.any { v ->
-                                        v is Collection<*> && v.any { pkgFuncKeyClass.isInstance(it) }
+                                    val hasFuncVal = map.values.any { v ->
+                                        v is Collection<*> && (
+                                            v.any { pkgFuncKeyClass.isInstance(it) } ||
+                                                v.contains("background") ||
+                                                v.contains("autoFraming")
+                                            )
                                     }
 
-                                    if (hasTargetPkgKey || hasFuncKeyVal) {
-                                        val mutableMap = LinkedHashMap<Any?, Any?>()
-                                        for ((k, v) in map) {
-                                            if (v is Collection<*> && v.any { pkgFuncKeyClass.isInstance(it) }) {
-                                                val merged = LinkedHashSet<Any>(v.filterNotNull())
-                                                merged.addAll(sevenDesiredKeys)
-                                                mutableMap[k] = if (v is Set<*>) merged else ArrayList(merged)
-                                            } else {
-                                                mutableMap[k] = v
-                                            }
-                                        }
-                                        for (pkg in TARGET_APPS) {
-                                            val existing = mutableMap[pkg]
-                                            if (existing == null || existing is Collection<*>) {
-                                                val merged = LinkedHashSet<Any>()
-                                                if (existing is Collection<*>) merged.addAll(existing.filterNotNull())
-                                                merged.addAll(sevenDesiredKeys)
-                                                mutableMap[pkg] = if (existing is Set<*>) merged else ArrayList(merged)
-                                            }
-                                        }
-                                        param.result = mutableMap
+                                    if (hasTargetPkgKey || hasFuncVal) {
                                         logOnce(
                                             "map_${clazz.name}_$mName",
-                                            "[VT][Map] Expanded ${clazz.name}.$mName"
+                                            "[VT][Map] ${clazz.name}.$mName sample=${map.entries.take(3)}"
                                         )
                                     }
                                 }
@@ -295,7 +288,37 @@ class MainHook : IXposedHookLoadPackage {
                 }
             }
 
-            XposedBridge.log("$TAG [VT] Hooks installed -> BKey=$bKeyHooks, FKey=$fKeyHooks, Col=$colHooks")
+            // 5. Jika paket fitur ditemukan (misal s4.*), pantau semua method di seluruh kelas paket tersebut
+            if (!featurePkgName.isNullOrEmpty()) {
+                val pkgClasses = allAppClasses.filter { it.`package`?.name == featurePkgName }
+                XposedBridge.log("$TAG [VT] Feature package '$featurePkgName' classes: ${pkgClasses.map { it.name }}")
+
+                for (cls in pkgClasses) {
+                    for (f in cls.declaredFields) {
+                        if (Modifier.isStatic(f.modifiers)) {
+                            runCatching {
+                                f.isAccessible = true
+                                val v = f.get(null)
+                                XposedBridge.log("$TAG [VT][PkgField] ${cls.name}.${f.name} = $v")
+                            }
+                        }
+                    }
+                    for (m in cls.declaredMethods) {
+                        if (m.name in IGNORED_METHODS) continue
+                        runCatching {
+                            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                                override fun afterHookedMethod(param: MethodHookParam) {
+                                    val argsStr = param.args?.joinToString(", ") ?: ""
+                                    logOnce(
+                                        "fpkg_${cls.name}_${m.name}_$argsStr",
+                                        "[VT][FPkg] ${cls.name}.${m.name}($argsStr) = ${param.result}"
+                                    )
+                                }
+                            })
+                        }
+                    }
+                }
+            }
         }.onFailure {
             XposedBridge.log("$TAG [VT] Scan error: ${it.message}")
         }
