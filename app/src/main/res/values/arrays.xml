@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="xposed_scope">
-        <!-- Core System & Samsung Video Effects UI -->
+        <!-- Core System & Samsung Video Effects -->
         <item>android</item>
         <item>com.android.systemui</item>
         <item>com.samsung.android.vtcamerasettings</item>
