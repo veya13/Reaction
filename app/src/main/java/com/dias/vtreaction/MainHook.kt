@@ -19,9 +19,8 @@ class MainHook : IXposedHookLoadPackage {
             "com.samsung.android.vtcamerasettings.feature.PackageAllowedFunctionKey"
 
         private val loggedKeys = ConcurrentHashMap.newKeySet<String>()
-        private val isInjectingOnlyMe = ThreadLocal.withInitial { false }
+        private var injectingOnlyMe = false
 
-        // 7 menu: Background, Face, Color tone, Auto framing, Reaction, Show me only, Light up
         private val TARGET_BOOLEAN_KEYS = setOf(
             "SETTINGS_SEGMENTATION_MODE_MENU",
             "SETTINGS_BEAUTY_MODE_MENU",
@@ -56,6 +55,13 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun getEnumName(obj: Any?): String? {
+        if (obj == null || !obj.javaClass.isEnum) return null
+        return runCatching {
+            XposedHelpers.callMethod(obj, "name") as? String
+        }.getOrNull()
+    }
+
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != VT_PKG) return
 
@@ -76,13 +82,17 @@ class MainHook : IXposedHookLoadPackage {
             return
         }
 
-        val allBoolConstants = booleanKeyClass.enumConstants?.filterIsInstance<Enum<*>>().orEmpty()
-        val sevenBoolKeys = allBoolConstants.filter { it.name in TARGET_BOOLEAN_KEYS }
-        val onlyMeBoolKey = sevenBoolKeys.firstOrNull { it.name == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU" }
+        val allBoolConstants = booleanKeyClass.enumConstants?.toList().orEmpty()
+        val sevenBoolKeys = allBoolConstants.filter { getEnumName(it) in TARGET_BOOLEAN_KEYS }
+        val onlyMeBoolKey = sevenBoolKeys.firstOrNull {
+            getEnumName(it) == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU"
+        }
 
-        val allFuncConstants = pkgFuncKeyClass.enumConstants?.filterIsInstance<Enum<*>>().orEmpty()
-        val sevenFuncKeys = allFuncConstants.filter { it.name in TARGET_FUNC_KEYS }
-        val onlyMeFuncKey = sevenFuncKeys.firstOrNull { it.name == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME" }
+        val allFuncConstants = pkgFuncKeyClass.enumConstants?.toList().orEmpty()
+        val sevenFuncKeys = allFuncConstants.filter { getEnumName(it) in TARGET_FUNC_KEYS }
+        val onlyMeFuncKey = sevenFuncKeys.firstOrNull {
+            getEnumName(it) == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME"
+        }
 
         // 1. Tambahkan "legacyOnlyMe" ke array fungsi t4.f.c
         if (t4fClass != null) {
@@ -107,8 +117,7 @@ class MainHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(s4aClass, "accept", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if (param.args.size < 2) return
-                    val keyEnum = param.args[0] as? Enum<*> ?: return
-                    val keyName = keyEnum.name
+                    val keyName = getEnumName(param.args[0]) ?: return
 
                     if (keyName in TARGET_BOOLEAN_KEYS || keyName in TARGET_FUNC_KEYS) {
                         if (param.args[1] != true) {
@@ -116,28 +125,28 @@ class MainHook : IXposedHookLoadPackage {
                         }
                     }
 
-                    if (isInjectingOnlyMe.get() != true) {
+                    if (!injectingOnlyMe) {
                         if (keyName == "SETTINGS_LIGHT_UP_MODE_MENU" && onlyMeBoolKey != null) {
-                            isInjectingOnlyMe.set(true)
+                            injectingOnlyMe = true
                             try {
                                 XposedBridge.invokeOriginalMethod(
                                     param.method,
                                     param.thisObject,
-                                    arrayOf<Any>(onlyMeBoolKey, true)
+                                    arrayOf(onlyMeBoolKey, true)
                                 )
                             } finally {
-                                isInjectingOnlyMe.set(false)
+                                injectingOnlyMe = false
                             }
                         } else if (keyName == "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP" && onlyMeFuncKey != null) {
-                            isInjectingOnlyMe.set(true)
+                            injectingOnlyMe = true
                             try {
                                 XposedBridge.invokeOriginalMethod(
                                     param.method,
                                     param.thisObject,
-                                    arrayOf<Any>(onlyMeFuncKey, true)
+                                    arrayOf(onlyMeFuncKey, true)
                                 )
                             } finally {
-                                isInjectingOnlyMe.set(false)
+                                injectingOnlyMe = false
                             }
                         }
                     }
@@ -176,12 +185,14 @@ class MainHook : IXposedHookLoadPackage {
                     runCatching {
                         XposedBridge.hookMethod(method, object : XC_MethodHook() {
                             override fun afterHookedMethod(param: MethodHookParam) {
-                                val enumArg = param.args.firstOrNull { it is Enum<*> } as? Enum<*> ?: return
+                                val enumName = getEnumName(
+                                    param.args.firstOrNull { it != null && it.javaClass.isEnum }
+                                ) ?: return
                                 logOnce(
-                                    "s4e_${method.name}_${enumArg.name}",
-                                    "[VT][Eval] s4.e.${method.name}(${enumArg.name}) orig=${param.result}"
+                                    "s4e_${method.name}_$enumName",
+                                    "[VT][Eval] s4.e.${method.name}($enumName) orig=${param.result}"
                                 )
-                                if (enumArg.name in TARGET_BOOLEAN_KEYS || enumArg.name in TARGET_FUNC_KEYS) {
+                                if (enumName in TARGET_BOOLEAN_KEYS || enumName in TARGET_FUNC_KEYS) {
                                     param.result = true
                                 }
                             }
@@ -195,72 +206,69 @@ class MainHook : IXposedHookLoadPackage {
     private fun expandAppProfileObject(
         obj: Any,
         pkgFuncKeyClass: Class<*>,
-        sevenFuncKeys: List<Enum<*>>,
+        sevenFuncKeys: List<Any>,
         booleanKeyClass: Class<*>,
-        sevenBoolKeys: List<Enum<*>>
+        sevenBoolKeys: List<Any>
     ) {
-        var cls: Class<*>? = obj.javaClass
-        while (cls != null && cls != Any::class.java) {
-            for (field in cls.declaredFields) {
-                if (Modifier.isStatic(field.modifiers)) continue
-                runCatching {
-                    field.isAccessible = true
-                    val value = field.get(obj)
-                    logOnce(
-                        "appinfo_${cls.name}_${field.name}",
-                        "[VT][AppInfo] ${cls.name}.${field.name} (${field.type.simpleName}) = $value"
-                    )
+        val targetClass = obj.javaClass
+        for (field in targetClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers)) continue
+            runCatching {
+                field.isAccessible = true
+                val value = field.get(obj)
+                logOnce(
+                    "appinfo_${targetClass.name}_${field.name}",
+                    "[VT][AppInfo] ${targetClass.name}.${field.name} (${field.type.simpleName}) = $value"
+                )
 
-                    when (value) {
-                        is Collection<*> -> {
-                            if (value.any { pkgFuncKeyClass.isInstance(it) }) {
-                                val merged = LinkedHashSet<Any>(value.filterNotNull())
-                                merged.addAll(sevenFuncKeys)
-                                field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
-                                logOnce("fix_col_f_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
-                            } else if (value.any { booleanKeyClass.isInstance(it) }) {
-                                val merged = LinkedHashSet<Any>(value.filterNotNull())
-                                merged.addAll(sevenBoolKeys)
-                                field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
-                                logOnce("fix_col_b_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
-                            } else if (value.any { it == "background" || it == "autoFraming" }) {
-                                val merged = LinkedHashSet<Any>(value.filterNotNull())
-                                merged.addAll(EXTRA_FUNC_STRINGS)
-                                field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
-                                logOnce("fix_col_s_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> $merged")
-                            }
+                when (value) {
+                    is Collection<*> -> {
+                        if (value.any { pkgFuncKeyClass.isInstance(it) }) {
+                            val merged = LinkedHashSet<Any>(value.filterNotNull())
+                            merged.addAll(sevenFuncKeys)
+                            field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
+                            logOnce("fix_col_f_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
+                        } else if (value.any { booleanKeyClass.isInstance(it) }) {
+                            val merged = LinkedHashSet<Any>(value.filterNotNull())
+                            merged.addAll(sevenBoolKeys)
+                            field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
+                            logOnce("fix_col_b_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
+                        } else if (value.any { it == "background" || it == "autoFraming" }) {
+                            val merged = LinkedHashSet<Any>(value.filterNotNull())
+                            merged.addAll(EXTRA_FUNC_STRINGS)
+                            field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
+                            logOnce("fix_col_s_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> $merged")
                         }
+                    }
 
-                        is String -> {
-                            if (value.contains("background") && value.contains("autoFraming")) {
-                                var updated = value
-                                for (extra in EXTRA_FUNC_STRINGS) {
-                                    if (!updated.contains(extra)) {
-                                        updated = if (updated.trimEnd().endsWith("]")) {
-                                            updated.trimEnd().dropLast(1) + ",\"$extra\"]"
-                                        } else {
-                                            "$updated,$extra"
-                                        }
+                    is String -> {
+                        if (value.contains("background") && value.contains("autoFraming")) {
+                            var updated = value
+                            for (extra in EXTRA_FUNC_STRINGS) {
+                                if (!updated.contains(extra)) {
+                                    updated = if (updated.trimEnd().endsWith("]")) {
+                                        updated.trimEnd().dropLast(1) + ",\"$extra\"]"
+                                    } else {
+                                        "$updated,$extra"
                                     }
                                 }
-                                if (updated != value) {
-                                    field.set(obj, updated)
-                                    logOnce("fix_str_${field.name}", "[VT][AppInfoFix] Updated ${field.name} -> $updated")
-                                }
+                            }
+                            if (updated != value) {
+                                field.set(obj, updated)
+                                logOnce("fix_str_${field.name}", "[VT][AppInfoFix] Updated ${field.name} -> $updated")
                             }
                         }
+                    }
 
-                        is Boolean -> {
-                            val lower = field.name.lowercase()
-                            if (!value && !lower.contains("disable") && !lower.contains("block") && !lower.contains("restrict")) {
-                                field.setBoolean(obj, true)
-                                logOnce("fix_bool_${field.name}", "[VT][AppInfoFix] Flipped ${field.name} -> true")
-                            }
+                    is Boolean -> {
+                        val lower = field.name.lowercase()
+                        if (!value && !lower.contains("disable") && !lower.contains("block") && !lower.contains("restrict")) {
+                            field.setBoolean(obj, true)
+                            logOnce("fix_bool_${field.name}", "[VT][AppInfoFix] Flipped ${field.name} -> true")
                         }
                     }
                 }
             }
-            cls = cls.superclass
         }
     }
 }
