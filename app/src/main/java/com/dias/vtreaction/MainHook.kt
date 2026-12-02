@@ -90,9 +90,8 @@ class MainHook : IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(t4fClass, "c", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val arr = param.result as? Array<*> ?: return
-                        if (arr.isArrayOf<String>() && arr.contains("background")) {
-                            @Suppress("UNCHECKED_CAST")
-                            val list = (arr as Array<String>).toMutableList()
+                        if (arr.any { it == "background" }) {
+                            val list = arr.filterIsInstance<String>().toMutableList()
                             if (!list.contains("legacyOnlyMe")) {
                                 list.add("legacyOnlyMe")
                                 param.result = list.toTypedArray()
@@ -124,7 +123,7 @@ class MainHook : IXposedHookLoadPackage {
                                 XposedBridge.invokeOriginalMethod(
                                     param.method,
                                     param.thisObject,
-                                    arrayOf(onlyMeBoolKey, true)
+                                    arrayOf<Any>(onlyMeBoolKey, true)
                                 )
                             } finally {
                                 isInjectingOnlyMe.set(false)
@@ -135,7 +134,7 @@ class MainHook : IXposedHookLoadPackage {
                                 XposedBridge.invokeOriginalMethod(
                                     param.method,
                                     param.thisObject,
-                                    arrayOf(onlyMeFuncKey, true)
+                                    arrayOf<Any>(onlyMeFuncKey, true)
                                 )
                             } finally {
                                 isInjectingOnlyMe.set(false)
@@ -152,7 +151,13 @@ class MainHook : IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(s4cClass, "accept", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val appInfoObj = param.args.firstOrNull() ?: return
-                        expandAppProfileObject(appInfoObj, pkgFuncKeyClass, sevenFuncKeys, booleanKeyClass, sevenBoolKeys)
+                        expandAppProfileObject(
+                            appInfoObj,
+                            pkgFuncKeyClass,
+                            sevenFuncKeys,
+                            booleanKeyClass,
+                            sevenBoolKeys
+                        )
                     }
                 })
                 XposedBridge.log("$TAG [VT] Hooked s4.c.accept (AllowedAppInfo override)")
@@ -211,17 +216,17 @@ class MainHook : IXposedHookLoadPackage {
                             if (value.any { pkgFuncKeyClass.isInstance(it) }) {
                                 val merged = LinkedHashSet<Any>(value.filterNotNull())
                                 merged.addAll(sevenFuncKeys)
-                                field.set(obj, if (value is Set<*>) merged else ArrayList(merged))
+                                field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
                                 logOnce("fix_col_f_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
                             } else if (value.any { booleanKeyClass.isInstance(it) }) {
                                 val merged = LinkedHashSet<Any>(value.filterNotNull())
                                 merged.addAll(sevenBoolKeys)
-                                field.set(obj, if (value is Set<*>) merged else ArrayList(merged))
+                                field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
                                 logOnce("fix_col_b_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size} keys")
-                            } else if (value.contains("background") || value.contains("autoFraming")) {
+                            } else if (value.any { it == "background" || it == "autoFraming" }) {
                                 val merged = LinkedHashSet<Any>(value.filterNotNull())
                                 merged.addAll(EXTRA_FUNC_STRINGS)
-                                field.set(obj, if (value is Set<*>) merged else ArrayList(merged))
+                                field.set(obj, if (value is Set<*>) merged else ArrayList<Any>(merged))
                                 logOnce("fix_col_s_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> $merged")
                             }
                         }
