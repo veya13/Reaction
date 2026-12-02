@@ -1,8 +1,6 @@
 package com.dias.vtreaction
 
-import android.content.ContentResolver
 import android.os.Build
-import android.provider.Settings
 import dalvik.system.DexFile
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -64,13 +62,12 @@ class MainHook : IXposedHookLoadPackage {
         hookSemFloatingFeature(lpparam)
         hookSemCscFeature(lpparam)
 
-        if (pkg == VT_PKG || pkg == SYSUI_PKG) {
-            hookSettingsQueries(lpparam)
-            scanAndHookEffectClasses(lpparam)
-        }
-
         if (pkg == VT_PKG) {
             spoofHardwareForVtCamera(lpparam)
+        }
+
+        if (pkg == VT_PKG || pkg == SYSUI_PKG) {
+            scanAndHookEffectClasses(lpparam)
         }
     }
 
@@ -95,7 +92,7 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     private fun spoofHardwareForVtCamera(lpparam: XC_LoadPackage.LoadPackageParam) {
-        try {
+        runCatching {
             XposedHelpers.setStaticObjectField(Build::class.java, "MODEL", "SM-S948B")
             XposedHelpers.setStaticObjectField(Build::class.java, "DEVICE", "pa3q")
             XposedHelpers.setStaticObjectField(Build::class.java, "PRODUCT", "pa3qxxx")
@@ -104,7 +101,6 @@ class MainHook : IXposedHookLoadPackage {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 XposedHelpers.setStaticObjectField(Build::class.java, "SOC_MODEL", "s5e9965")
             }
-        } catch (_: Throwable) {
         }
 
         val sysPropClass = XposedHelpers.findClassIfExists(
@@ -112,17 +108,13 @@ class MainHook : IXposedHookLoadPackage {
             lpparam.classLoader
         ) ?: return
 
-        val propHook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                val key = param.args[0] as? String ?: return
-                SPOOFED_PROPS[key]?.let { param.result = it }
-            }
-        }
-
-        try {
-            XposedHelpers.findAndHookMethod(sysPropClass, "get", String::class.java, propHook)
-            XposedHelpers.findAndHookMethod(sysPropClass, "get", String::class.java, String::class.java, propHook)
-        } catch (_: Throwable) {
+        runCatching {
+            XposedBridge.hookAllMethods(sysPropClass, "get", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val key = param.args.firstOrNull() as? String ?: return
+                    SPOOFED_PROPS[key]?.let { param.result = it }
+                }
+            })
         }
     }
 
@@ -134,66 +126,64 @@ class MainHook : IXposedHookLoadPackage {
 
         val pkg = lpparam.packageName
 
-        val boolHook = object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val tag = param.args[0] as? String ?: return
-                if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
-                    XposedBridge.log("$TAG [$pkg][FF-Bool] $tag = ${param.result}")
+        runCatching {
+            XposedBridge.hookAllMethods(floatingClass, "getBoolean", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val tag = param.args.firstOrNull() as? String ?: return
+                    if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
+                        XposedBridge.log("$TAG [$pkg][FF-Bool] $tag = ${param.result}")
+                    }
+                    if (isRelevantTag(tag)) {
+                        param.result = true
+                    }
                 }
-                if (isRelevantTag(tag)) {
-                    param.result = true
-                }
-            }
+            })
+        }.onFailure {
+            XposedBridge.log("$TAG [$pkg] getBoolean hook err: ${it.message}")
         }
 
-        val intHook = object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val tag = param.args[0] as? String ?: return
-                if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
-                    XposedBridge.log("$TAG [$pkg][FF-Int] $tag = ${param.result}")
+        runCatching {
+            XposedBridge.hookAllMethods(floatingClass, "getInteger", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val tag = param.args.firstOrNull() as? String ?: return
+                    if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
+                        XposedBridge.log("$TAG [$pkg][FF-Int] $tag = ${param.result}")
+                    }
+                    if (tag.contains("AI_VERSION", ignoreCase = true)) {
+                        param.result = 20261
+                    } else if (isRelevantTag(tag)) {
+                        val cur = (param.result as? Int) ?: 0
+                        if (cur < 4) param.result = 4
+                    }
                 }
-                if (tag.contains("AI_VERSION", ignoreCase = true)) {
-                    param.result = 20261
-                } else if (isRelevantTag(tag)) {
-                    val cur = (param.result as? Int) ?: 0
-                    if (cur < 4) param.result = 4
-                }
-            }
+            })
+        }.onFailure {
+            XposedBridge.log("$TAG [$pkg] getInteger hook err: ${it.message}")
         }
 
-        val strHook = object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val tag = param.args[0] as? String ?: return
-                val cur = param.result as? String
-                if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
-                    XposedBridge.log("$TAG [$pkg][FF-Str] $tag = '$cur'")
-                }
-                if (tag.contains("AI_VERSION", ignoreCase = true)) {
-                    param.result = "20261"
-                } else if (tag.contains("CONFIG_VIDEO_CALL_EFFECT", ignoreCase = true)) {
-                    if (cur.isNullOrEmpty() || cur.equals("FALSE", true) ||
-                        cur.equals("V1", true) || cur.equals("V2", true) || cur.equals("V3", true) ||
-                        cur == "1" || cur == "2" || cur == "3"
-                    ) {
+        runCatching {
+            XposedBridge.hookAllMethods(floatingClass, "getString", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val tag = param.args.firstOrNull() as? String ?: return
+                    val cur = param.result as? String
+                    if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
+                        XposedBridge.log("$TAG [$pkg][FF-Str] $tag = '$cur'")
+                    }
+                    if (tag.contains("AI_VERSION", ignoreCase = true)) {
+                        param.result = "20261"
+                    } else if (tag.contains("CONFIG_VIDEO_CALL_EFFECT", ignoreCase = true)) {
                         param.result = "V4"
-                    }
-                } else if (isRelevantTag(tag)) {
-                    if (cur.isNullOrEmpty() || cur.equals("FALSE", true)) {
-                        param.result = "TRUE"
+                    } else if (isRelevantTag(tag)) {
+                        if (cur.isNullOrEmpty() || cur.equals("FALSE", ignoreCase = true) ||
+                            cur.equals("V1", true) || cur.equals("V2", true) || cur.equals("V3", true)
+                        ) {
+                            param.result = "TRUE"
+                        }
                     }
                 }
-            }
-        }
-
-        try {
-            XposedHelpers.findAndHookMethod(floatingClass, "getBoolean", String::class.java, boolHook)
-            XposedHelpers.findAndHookMethod(floatingClass, "getBoolean", String::class.java, Boolean::class.javaPrimitiveType, boolHook)
-            XposedHelpers.findAndHookMethod(floatingClass, "getInt", String::class.java, intHook)
-            XposedHelpers.findAndHookMethod(floatingClass, "getInt", String::class.java, Int::class.javaPrimitiveType, intHook)
-            XposedHelpers.findAndHookMethod(floatingClass, "getString", String::class.java, strHook)
-            XposedHelpers.findAndHookMethod(floatingClass, "getString", String::class.java, String::class.java, strHook)
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG [$pkg] FloatingFeature hook error: ${t.message}")
+            })
+        }.onFailure {
+            XposedBridge.log("$TAG [$pkg] getString hook err: ${it.message}")
         }
     }
 
@@ -203,82 +193,47 @@ class MainHook : IXposedHookLoadPackage {
             lpparam.classLoader
         ) ?: return
 
-        try {
-            XposedHelpers.findAndHookMethod(
-                cscClass,
-                "getBoolean",
-                String::class.java,
-                Boolean::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val tag = param.args[0] as? String
-                        if (isRelevantTag(tag)) param.result = true
-                    }
+        runCatching {
+            XposedBridge.hookAllMethods(cscClass, "getBoolean", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val tag = param.args.firstOrNull() as? String
+                    if (isRelevantTag(tag)) param.result = true
                 }
-            )
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun hookSettingsQueries(lpparam: XC_LoadPackage.LoadPackageParam) {
-        val pkg = lpparam.packageName
-        val settingsHook = object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val key = param.args.getOrNull(1) as? String ?: return
-                if (isLoggableTag(key)) {
-                    XposedBridge.log("$TAG [$pkg][Settings] $key = ${param.result}")
-                }
-            }
-        }
-
-        try {
-            XposedHelpers.findAndHookMethod(
-                Settings.System::class.java,
-                "getInt",
-                ContentResolver::class.java,
-                String::class.java,
-                Int::class.javaPrimitiveType,
-                settingsHook
-            )
-            XposedHelpers.findAndHookMethod(
-                Settings.Global::class.java,
-                "getInt",
-                ContentResolver::class.java,
-                String::class.java,
-                Int::class.javaPrimitiveType,
-                settingsHook
-            )
-        } catch (_: Throwable) {
+            })
         }
     }
 
     @Suppress("DEPRECATION")
     private fun scanAndHookEffectClasses(lpparam: XC_LoadPackage.LoadPackageParam) {
-        val apkPath = lpparam.appInfo?.sourceDir ?: return
         val pkg = lpparam.packageName
+        val apkPaths = buildList {
+            lpparam.appInfo?.sourceDir?.let { add(it) }
+            lpparam.appInfo?.splitSourceDirs?.let { addAll(it) }
+        }
+        if (apkPaths.isEmpty()) return
 
-        try {
-            val dexFile = DexFile(apkPath)
-            val entries = dexFile.entries()
+        runCatching {
             val targetClasses = mutableListOf<Class<*>>()
-
-            while (entries.hasMoreElements()) {
-                val name = entries.nextElement()
-                val matchesPkg = if (pkg == VT_PKG) {
-                    name.contains("vtcamera", ignoreCase = true) || !name.contains('.')
-                } else {
-                    name.contains("vtcamera", ignoreCase = true) ||
-                        name.contains("videocalleffect", ignoreCase = true) ||
-                        name.contains("videoeffect", ignoreCase = true)
-                }
-
-                if (matchesPkg) {
-                    XposedHelpers.findClassIfExists(name, lpparam.classLoader)?.let {
-                        targetClasses.add(it)
+            for (path in apkPaths) {
+                val dexFile = DexFile(path)
+                val entries = dexFile.entries()
+                while (entries.hasMoreElements()) {
+                    val name = entries.nextElement()
+                    val matchesPkg = if (pkg == VT_PKG) {
+                        name.contains("vtcamera", ignoreCase = true) || !name.contains('.')
+                    } else {
+                        name.contains("vtcamera", ignoreCase = true) ||
+                            name.contains("videocalleffect", ignoreCase = true) ||
+                            name.contains("videoeffect", ignoreCase = true)
+                    }
+                    if (matchesPkg) {
+                        XposedHelpers.findClassIfExists(name, lpparam.classLoader)?.let {
+                            targetClasses.add(it)
+                        }
                     }
                 }
+                dexFile.close()
             }
-            dexFile.close()
 
             XposedBridge.log("$TAG [$pkg] Found ${targetClasses.size} vtcamera/effect classes")
 
@@ -295,7 +250,6 @@ class MainHook : IXposedHookLoadPackage {
 
                     val params = method.parameterTypes
 
-                    // Hook static boolean(Enum) checks (bypass R8 obfuscation)
                     if (Modifier.isStatic(method.modifiers) &&
                         params.size == 1 &&
                         params[0] in enumClasses
@@ -308,7 +262,6 @@ class MainHook : IXposedHookLoadPackage {
                         XposedBridge.log("$TAG [$pkg] Hooked Enum check: ${clazz.name}.${method.name}")
                     }
 
-                    // Hook whitelist khusus WhatsApp, Instagram, TikTok
                     if (params.size == 1 && params[0] == String::class.java) {
                         val mName = method.name
                         if (!mName.contains("Block", true) &&
@@ -328,8 +281,8 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
             }
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG [$pkg] DEX scan error: ${t.message}")
+        }.onFailure {
+            XposedBridge.log("$TAG [$pkg] DEX scan error: ${it.message}")
         }
     }
 }
