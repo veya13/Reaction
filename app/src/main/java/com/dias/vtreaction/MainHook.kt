@@ -224,7 +224,6 @@ class MainHook : IXposedHookLoadPackage {
                             val res = param.result
                             logOnce("s4l_m_$mName", "[VT][S4L] s4.l.$mName(${args?.toList()}) -> $res")
 
-                            // Jika method s4.l mengecek apakah PackageAllowedFunctionKey diizinkan
                             if (res is Boolean && args != null) {
                                 for (a in args) {
                                     val eName = enumName(a)
@@ -235,7 +234,6 @@ class MainHook : IXposedHookLoadPackage {
                                 }
                             }
 
-                            // Jika method s4.l mengembalikan Collection fitur atau nama fitur
                             if (res is Collection<*>) {
                                 val merged = LinkedHashSet<Any>()
                                 var isFuncEnum = false
@@ -285,7 +283,6 @@ class MainHook : IXposedHookLoadPackage {
                     val mutableMap = v as? MutableMap<Any?, Any?> ?: continue
                     var patchedCount = 0
                     for ((k, mapVal) in mutableMap.entries.toList()) {
-                        // Kasus 1: Map<PackageAllowedFunctionKey, Boolean>
                         if (k != null && pkgFuncKeyClass.isInstance(k) && mapVal is Boolean && !mapVal) {
                             val kName = enumName(k)
                             if (kName != null && kName in TARGET_FUNC_KEYS) {
@@ -293,7 +290,6 @@ class MainHook : IXposedHookLoadPackage {
                                 patchedCount++
                             }
                         }
-                        // Kasus 2: Map<String, Collection<PackageAllowedFunctionKey>>
                         if (mapVal is Collection<*>) {
                             val merged = LinkedHashSet<Any>()
                             var isFuncEnum = false
