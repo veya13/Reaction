@@ -64,6 +64,10 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun hasText(source: String, sub: String): Boolean {
+        return source.indexOf(sub) >= 0
+    }
+
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != VT_PKG) return
 
@@ -188,7 +192,8 @@ class MainHook : IXposedHookLoadPackage {
             try {
                 field.isAccessible = true
                 val value = field.get(obj)
-                logOnce("info_${field.name}", "[VT][AppInfo] ${field.name} = $value")
+                val fName = field.name.toString()
+                logOnce("info_$fName", "[VT][AppInfo] $fName = $value")
 
                 if (value is Collection<*>) {
                     val merged = LinkedHashSet<Any>()
@@ -211,12 +216,12 @@ class MainHook : IXposedHookLoadPackage {
                         if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
                         val replacement: Any = if (value is Set<*>) merged else ArrayList(merged)
                         field.set(obj, replacement)
-                        logOnce("fix_${field.name}", "[VT][AppInfoFix] ${field.name} -> ${merged.size}")
+                        logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> ${merged.size}")
                     }
-                } else if (value is String && value.contains("background") && value.contains("autoFraming")) {
+                } else if (value is String && hasText(value, "background") && hasText(value, "autoFraming")) {
                     var updated = value
                     for (extra in EXTRA_FUNC_STRINGS) {
-                        if (!updated.contains(extra)) {
+                        if (!hasText(updated, extra)) {
                             updated = if (updated.trimEnd().endsWith("]")) {
                                 updated.trimEnd().dropLast(1) + ",\"$extra\"]"
                             } else {
@@ -226,13 +231,13 @@ class MainHook : IXposedHookLoadPackage {
                     }
                     if (updated != value) {
                         field.set(obj, updated)
-                        logOnce("fix_${field.name}", "[VT][AppInfoFix] ${field.name} -> $updated")
+                        logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> $updated")
                     }
                 } else if (value is Boolean && !value) {
-                    val lower = field.name.lowercase()
-                    if (!lower.contains("disable") && !lower.contains("block") && !lower.contains("restrict")) {
+                    val lower = fName.lowercase()
+                    if (!hasText(lower, "disable") && !hasText(lower, "block") && !hasText(lower, "restrict")) {
                         field.setBoolean(obj, true)
-                        logOnce("fix_${field.name}", "[VT][AppInfoFix] ${field.name} -> true")
+                        logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> true")
                     }
                 }
             } catch (_: Throwable) {
