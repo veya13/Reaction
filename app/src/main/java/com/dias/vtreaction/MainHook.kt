@@ -5,7 +5,6 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import java.lang.reflect.Field
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
@@ -56,7 +55,7 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun getEnumName(obj: Any?): String? {
+    private fun enumName(obj: Any?): String? {
         if (obj == null || !obj.javaClass.isEnum) return null
         return try {
             XposedHelpers.callMethod(obj, "name") as? String
@@ -69,73 +68,33 @@ class MainHook : IXposedHookLoadPackage {
         if (lpparam.packageName != VT_PKG) return
 
         XposedBridge.log("$TAG >>> VT Camera Process Started <<<")
-        hookS4FeaturePipeline(lpparam)
-    }
 
-    private fun hookS4FeaturePipeline(lpparam: XC_LoadPackage.LoadPackageParam) {
-        val booleanKeyClass = XposedHelpers.findClassIfExists(BOOLEAN_KEY_CLASS, lpparam.classLoader)
-        val pkgFuncKeyClass = XposedHelpers.findClassIfExists(PKG_FUNC_ENUM, lpparam.classLoader)
-        val s4aClass = XposedHelpers.findClassIfExists("s4.a", lpparam.classLoader)
-        val s4cClass = XposedHelpers.findClassIfExists("s4.c", lpparam.classLoader)
-        val s4eClass = XposedHelpers.findClassIfExists("s4.e", lpparam.classLoader)
-        val t4fClass = XposedHelpers.findClassIfExists("t4.f", lpparam.classLoader)
+        val cl = lpparam.classLoader
+        val booleanKeyClass = XposedHelpers.findClassIfExists(BOOLEAN_KEY_CLASS, cl) ?: return
+        val pkgFuncKeyClass = XposedHelpers.findClassIfExists(PKG_FUNC_ENUM, cl) ?: return
+        val s4aClass = XposedHelpers.findClassIfExists("s4.a", cl) ?: return
+        val s4cClass = XposedHelpers.findClassIfExists("s4.c", cl)
+        val s4eClass = XposedHelpers.findClassIfExists("s4.e", cl)
+        val t4fClass = XposedHelpers.findClassIfExists("t4.f", cl)
 
-        if (booleanKeyClass == null || pkgFuncKeyClass == null || s4aClass == null) {
-            XposedBridge.log("$TAG [VT] ERROR: Target classes missing")
-            return
-        }
+        val sevenBoolKeys = booleanKeyClass.enumConstants?.filter { enumName(it) in TARGET_BOOLEAN_KEYS }.orEmpty()
+        val onlyMeBoolKey = sevenBoolKeys.firstOrNull { enumName(it) == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU" }
 
-        val sevenBoolKeys = ArrayList<Any>()
-        var onlyMeBoolKey: Any? = null
-        val rawBoolConsts = booleanKeyClass.enumConstants
-        if (rawBoolConsts != null) {
-            for (c in rawBoolConsts) {
-                if (c != null) {
-                    val n = getEnumName(c)
-                    if (n != null && TARGET_BOOLEAN_KEYS.contains(n)) {
-                        sevenBoolKeys.add(c)
-                        if (n == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU") {
-                            onlyMeBoolKey = c
-                        }
-                    }
-                }
-            }
-        }
+        val sevenFuncKeys = pkgFuncKeyClass.enumConstants?.filter { enumName(it) in TARGET_FUNC_KEYS }.orEmpty()
+        val onlyMeFuncKey = sevenFuncKeys.firstOrNull { enumName(it) == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME" }
 
-        val sevenFuncKeys = ArrayList<Any>()
-        var onlyMeFuncKey: Any? = null
-        val rawFuncConsts = pkgFuncKeyClass.enumConstants
-        if (rawFuncConsts != null) {
-            for (c in rawFuncConsts) {
-                if (c != null) {
-                    val n = getEnumName(c)
-                    if (n != null && TARGET_FUNC_KEYS.contains(n)) {
-                        sevenFuncKeys.add(c)
-                        if (n == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME") {
-                            onlyMeFuncKey = c
-                        }
-                    }
-                }
-            }
-        }
-
-        // 1. Tambahkan "legacyOnlyMe" ke array fungsi t4.f.c
+        // 1. Tambahkan "legacyOnlyMe" ke t4.f.c
         if (t4fClass != null) {
             try {
                 XposedBridge.hookAllMethods(t4fClass, "c", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val arr = param.result as? Array<*> ?: return
-                        var hasBg = false
-                        val list = ArrayList<String>()
-                        for (item in arr) {
-                            if (item is String) {
-                                list.add(item)
-                                if (item == "background") hasBg = true
+                        if (arr.contains("background")) {
+                            val list = arr.filterIsInstance<String>().toMutableList()
+                            if (!list.contains("legacyOnlyMe")) {
+                                list.add("legacyOnlyMe")
+                                param.result = list.toTypedArray()
                             }
-                        }
-                        if (hasBg && !list.contains("legacyOnlyMe")) {
-                            list.add("legacyOnlyMe")
-                            param.result = list.toTypedArray()
                         }
                     }
                 })
@@ -149,29 +108,27 @@ class MainHook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val args = param.args ?: return
                     if (args.size < 2) return
-                    val keyName = getEnumName(args[0]) ?: return
+                    val keyName = enumName(args[0]) ?: return
 
-                    if (TARGET_BOOLEAN_KEYS.contains(keyName) || TARGET_FUNC_KEYS.contains(keyName)) {
+                    if (keyName in TARGET_BOOLEAN_KEYS || keyName in TARGET_FUNC_KEYS) {
                         if (args[1] != true) {
                             args[1] = true
                         }
                     }
 
-                    val targetObj = param.thisObject
-                    if (!injectingOnlyMe && targetObj != null) {
-                        val bKey = onlyMeBoolKey
-                        val fKey = onlyMeFuncKey
-                        if (keyName == "SETTINGS_LIGHT_UP_MODE_MENU" && bKey != null) {
+                    val target = param.thisObject ?: return
+                    if (!injectingOnlyMe) {
+                        if (keyName == "SETTINGS_LIGHT_UP_MODE_MENU" && onlyMeBoolKey != null) {
                             injectingOnlyMe = true
                             try {
-                                XposedHelpers.callMethod(targetObj, "accept", bKey, true)
+                                XposedHelpers.callMethod(target, "accept", onlyMeBoolKey, true)
                             } catch (_: Throwable) {
                             }
                             injectingOnlyMe = false
-                        } else if (keyName == "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP" && fKey != null) {
+                        } else if (keyName == "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP" && onlyMeFuncKey != null) {
                             injectingOnlyMe = true
                             try {
-                                XposedHelpers.callMethod(targetObj, "accept", fKey, true)
+                                XposedHelpers.callMethod(target, "accept", onlyMeFuncKey, true)
                             } catch (_: Throwable) {
                             }
                             injectingOnlyMe = false
@@ -182,23 +139,15 @@ class MainHook : IXposedHookLoadPackage {
         } catch (_: Throwable) {
         }
 
-        // 3. Perluas profil aplikasi dari database (i4.b) sebelum diproses s4.c.accept
+        // 3. Perluas profil aplikasi dari database (i4.b) pada s4.c.accept
         if (s4cClass != null) {
             try {
                 XposedBridge.hookAllMethods(s4cClass, "accept", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val args = param.args ?: return
-                        val appInfoObj = args.firstOrNull() ?: return
-                        expandAppProfileObject(
-                            appInfoObj,
-                            pkgFuncKeyClass,
-                            sevenFuncKeys,
-                            booleanKeyClass,
-                            sevenBoolKeys
-                        )
+                        val appInfo = param.args?.firstOrNull() ?: return
+                        patchAppInfo(appInfo, pkgFuncKeyClass, sevenFuncKeys, booleanKeyClass, sevenBoolKeys)
                     }
                 })
-                XposedBridge.log("$TAG [VT] Hooked s4.c.accept")
             } catch (_: Throwable) {
             }
         }
@@ -207,33 +156,16 @@ class MainHook : IXposedHookLoadPackage {
         if (s4eClass != null) {
             for (method in s4eClass.declaredMethods) {
                 val ret = method.returnType
+                if (ret != Boolean::class.javaPrimitiveType && ret != Boolean::class.java) continue
                 val params = method.parameterTypes
-                val isBool = ret == Boolean::class.javaPrimitiveType || ret == Boolean::class.java
-                if (!isBool) continue
-
                 if (params.contains(booleanKeyClass) || params.contains(pkgFuncKeyClass)) {
                     try {
                         XposedBridge.hookMethod(method, object : XC_MethodHook() {
                             override fun afterHookedMethod(param: MethodHookParam) {
-                                val args = param.args ?: return
-                                var enumName: String? = null
-                                for (a in args) {
-                                    val n = getEnumName(a)
-                                    if (n != null) {
-                                        enumName = n
-                                        break
-                                    }
-                                }
-                                if (enumName != null) {
-                                    logOnce(
-                                        "s4e_${method.name}_$enumName",
-                                        "[VT][Eval] s4.e.${method.name}($enumName) orig=${param.result}"
-                                    )
-                                    if (TARGET_BOOLEAN_KEYS.contains(enumName) ||
-                                        TARGET_FUNC_KEYS.contains(enumName)
-                                    ) {
-                                        param.result = true
-                                    }
+                                val enumArg = param.args?.firstOrNull { enumName(it) != null } ?: return
+                                val name = enumName(enumArg) ?: return
+                                if (name in TARGET_BOOLEAN_KEYS || name in TARGET_FUNC_KEYS) {
+                                    param.result = true
                                 }
                             }
                         })
@@ -244,95 +176,67 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun expandAppProfileObject(
+    private fun patchAppInfo(
         obj: Any,
         pkgFuncKeyClass: Class<*>,
         sevenFuncKeys: List<Any>,
         booleanKeyClass: Class<*>,
         sevenBoolKeys: List<Any>
     ) {
-        val targetClass = obj.javaClass
-        for (field in targetClass.declaredFields) {
+        for (field in obj.javaClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers)) continue
             try {
                 field.isAccessible = true
                 val value = field.get(obj)
-                logOnce(
-                    "appinfo_${targetClass.name}_${field.name}",
-                    "[VT][AppInfo] ${targetClass.name}.${field.name} (${field.type.simpleName}) = $value"
-                )
+                logOnce("info_${field.name}", "[VT][AppInfo] ${field.name} = $value")
 
                 if (value is Collection<*>) {
-                    var hasFuncEnum = false
-                    var hasBoolEnum = false
-                    var hasFuncStr = false
                     val merged = LinkedHashSet<Any>()
+                    var isFuncEnum = false
+                    var isBoolEnum = false
+                    var isStrList = false
 
                     for (item in value) {
                         if (item != null) {
                             merged.add(item)
-                            if (pkgFuncKeyClass.isInstance(item)) hasFuncEnum = true
-                            if (booleanKeyClass.isInstance(item)) hasBoolEnum = true
-                            if (item == "background" || item == "autoFraming") hasFuncStr = true
+                            if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
+                            if (booleanKeyClass.isInstance(item)) isBoolEnum = true
+                            if (item == "background" || item == "autoFraming") isStrList = true
                         }
                     }
 
-                    if (hasFuncEnum) {
-                        merged.addAll(sevenFuncKeys)
-                        setCollectionField(field, obj, value, merged)
-                    } else if (hasBoolEnum) {
-                        merged.addAll(sevenBoolKeys)
-                        setCollectionField(field, obj, value, merged)
-                    } else if (hasFuncStr) {
-                        merged.addAll(EXTRA_FUNC_STRINGS)
-                        setCollectionField(field, obj, value, merged)
+                    if (isFuncEnum || isBoolEnum || isStrList) {
+                        if (isFuncEnum) merged.addAll(sevenFuncKeys)
+                        if (isBoolEnum) merged.addAll(sevenBoolKeys)
+                        if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
+                        val replacement: Any = if (value is Set<*>) merged else ArrayList(merged)
+                        field.set(obj, replacement)
+                        logOnce("fix_${field.name}", "[VT][AppInfoFix] ${field.name} -> ${merged.size}")
                     }
-                } else if (value is String) {
-                    if (value.contains("background") && value.contains("autoFraming")) {
-                        var updated = value
-                        for (extra in EXTRA_FUNC_STRINGS) {
-                            if (!updated.contains(extra)) {
-                                updated = if (updated.trimEnd().endsWith("]")) {
-                                    updated.trimEnd().dropLast(1) + ",\"$extra\"]"
-                                } else {
-                                    "$updated,$extra"
-                                }
+                } else if (value is String && value.contains("background") && value.contains("autoFraming")) {
+                    var updated = value
+                    for (extra in EXTRA_FUNC_STRINGS) {
+                        if (!updated.contains(extra)) {
+                            updated = if (updated.trimEnd().endsWith("]")) {
+                                updated.trimEnd().dropLast(1) + ",\"$extra\"]"
+                            } else {
+                                "$updated,$extra"
                             }
                         }
-                        if (updated != value) {
-                            field.set(obj, updated)
-                            logOnce("fix_str_${field.name}", "[VT][AppInfoFix] Updated ${field.name} -> $updated")
-                        }
                     }
-                } else if (value is Boolean) {
+                    if (updated != value) {
+                        field.set(obj, updated)
+                        logOnce("fix_${field.name}", "[VT][AppInfoFix] ${field.name} -> $updated")
+                    }
+                } else if (value is Boolean && !value) {
                     val lower = field.name.lowercase()
-                    if (!value &&
-                        !lower.contains("disable") &&
-                        !lower.contains("block") &&
-                        !lower.contains("restrict")
-                    ) {
+                    if (!lower.contains("disable") && !lower.contains("block") && !lower.contains("restrict")) {
                         field.setBoolean(obj, true)
-                        logOnce("fix_bool_${field.name}", "[VT][AppInfoFix] Flipped ${field.name} -> true")
+                        logOnce("fix_${field.name}", "[VT][AppInfoFix] ${field.name} -> true")
                     }
                 }
             } catch (_: Throwable) {
             }
         }
-    }
-
-    private fun setCollectionField(
-        field: Field,
-        target: Any,
-        original: Collection<*>,
-        merged: LinkedHashSet<Any>
-    ) {
-        if (original is Set<*>) {
-            field.set(target, merged)
-        } else {
-            val list = ArrayList<Any>()
-            list.addAll(merged)
-            field.set(target, list)
-        }
-        logOnce("fix_col_${field.name}", "[VT][AppInfoFix] Expanded ${field.name} -> ${merged.size}")
     }
 }
