@@ -5,6 +5,7 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import java.lang.reflect.Field
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
@@ -152,7 +153,7 @@ class MainHook : IXposedHookLoadPackage {
 
                     if (TARGET_BOOLEAN_KEYS.contains(keyName) || TARGET_FUNC_KEYS.contains(keyName)) {
                         if (args[1] != true) {
-                            args[1] = java.lang.Boolean.TRUE
+                            args[1] = true
                         }
                     }
 
@@ -163,22 +164,14 @@ class MainHook : IXposedHookLoadPackage {
                         if (keyName == "SETTINGS_LIGHT_UP_MODE_MENU" && bKey != null) {
                             injectingOnlyMe = true
                             try {
-                                XposedHelpers.callMethod(
-                                    targetObj,
-                                    "accept",
-                                    arrayOf<Any>(bKey, java.lang.Boolean.TRUE)
-                                )
+                                XposedHelpers.callMethod(targetObj, "accept", bKey, true)
                             } catch (_: Throwable) {
                             }
                             injectingOnlyMe = false
                         } else if (keyName == "PACKAGE_AVAILABLE_FUNCTION_LIGHT_UP" && fKey != null) {
                             injectingOnlyMe = true
                             try {
-                                XposedHelpers.callMethod(
-                                    targetObj,
-                                    "accept",
-                                    arrayOf<Any>(fKey, java.lang.Boolean.TRUE)
-                                )
+                                XposedHelpers.callMethod(targetObj, "accept", fKey, true)
                             } catch (_: Throwable) {
                             }
                             injectingOnlyMe = false
@@ -239,7 +232,7 @@ class MainHook : IXposedHookLoadPackage {
                                     if (TARGET_BOOLEAN_KEYS.contains(enumName) ||
                                         TARGET_FUNC_KEYS.contains(enumName)
                                     ) {
-                                        param.result = java.lang.Boolean.TRUE
+                                        param.result = true
                                     }
                                 }
                             }
@@ -328,7 +321,7 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     private fun setCollectionField(
-        field: java.lang.reflect.Field,
+        field: Field,
         target: Any,
         original: Collection<*>,
         merged: LinkedHashSet<Any>
