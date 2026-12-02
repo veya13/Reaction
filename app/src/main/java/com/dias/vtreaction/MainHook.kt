@@ -191,7 +191,7 @@ class MainHook : IXposedHookLoadPackage {
             try {
                 field.isAccessible = true
                 val value = field.get(obj)
-                val fName = field.name ?: "field"
+                val fName: String = field.name ?: "field"
                 logOnce("info_$fName", "[VT][AppInfo] $fName = $value")
 
                 if (value is Collection<*>) {
@@ -217,20 +217,24 @@ class MainHook : IXposedHookLoadPackage {
                         field.set(obj, replacement)
                         logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> ${merged.size}")
                     }
-                } else if (value is String && value.indexOf("background") >= 0 && value.indexOf("autoFraming") >= 0) {
-                    var updated = value
-                    for (extra in EXTRA_FUNC_STRINGS) {
-                        if (updated.indexOf(extra) < 0) {
-                            updated = if (updated.trimEnd().endsWith("]")) {
-                                updated.trimEnd().dropLast(1) + ",\"$extra\"]"
-                            } else {
-                                "$updated,$extra"
+                } else if (value is String) {
+                    val strVal: String = value
+                    if (strVal.contains("background") && strVal.contains("autoFraming")) {
+                        var updated: String = strVal
+                        for (extra in EXTRA_FUNC_STRINGS) {
+                            if (!updated.contains(extra)) {
+                                val trimmed: String = updated.trimEnd()
+                                updated = if (trimmed.endsWith("]")) {
+                                    trimmed.dropLast(1) + ",\"$extra\"]"
+                                } else {
+                                    "$updated,$extra"
+                                }
                             }
                         }
-                    }
-                    if (updated != value) {
-                        field.set(obj, updated)
-                        logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> $updated")
+                        if (updated != strVal) {
+                            field.set(obj, updated)
+                            logOnce("fix_$fName", "[VT][AppInfoFix] $fName -> $updated")
+                        }
                     }
                 }
             } catch (_: Throwable) {
