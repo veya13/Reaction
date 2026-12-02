@@ -1,5 +1,6 @@
 package com.dias.vtreaction
 
+import android.content.Context
 import android.os.Build
 import dalvik.system.DexFile
 import de.robv.android.xposed.IXposedHookLoadPackage
@@ -14,13 +15,29 @@ class MainHook : IXposedHookLoadPackage {
     companion object {
         private const val TAG = "[VTReaction-S21U]"
         private const val VT_PKG = "com.samsung.android.vtcamerasettings"
-        private const val SYSUI_PKG = "com.android.systemui"
 
         private val TARGET_APPS = setOf(
             "com.whatsapp",
             "com.instagram.android",
             "com.ss.android.ugc.trill",
             "com.zhiliaoapp.musically"
+        )
+
+        private val EFFECT_MARKERS = setOf(
+            "REACTION",
+            "COLOR_TONE",
+            "SHOW_ME_ONLY",
+            "LIGHT_UP",
+            "AUTO_FRAMING",
+            "BACKGROUND",
+            "FACE"
+        )
+
+        private val TARGET_UNLOCK_EFFECTS = setOf(
+            "REACTION",
+            "COLOR_TONE",
+            "SHOW_ME_ONLY",
+            "LIGHT_UP"
         )
 
         private val ENABLED_KEYWORDS = listOf(
@@ -57,17 +74,15 @@ class MainHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         val pkg = lpparam.packageName
-        XposedBridge.log("$TAG Hooked package: $pkg")
+        XposedBridge.log("$TAG Loaded in: $pkg")
 
         hookSemFloatingFeature(lpparam)
         hookSemCscFeature(lpparam)
 
         if (pkg == VT_PKG) {
-            spoofHardwareForVtCamera(lpparam)
-        }
-
-        if (pkg == VT_PKG || pkg == SYSUI_PKG) {
-            scanAndHookEffectClasses(lpparam)
+            XposedBridge.log("$TAG >>> Initializing VT Camera Effects hook <<<")
+            spoofHardware(lpparam)
+            hookAllVtCameraClasses(lpparam)
         }
     }
 
@@ -78,20 +93,7 @@ class MainHook : IXposedHookLoadPackage {
         return ENABLED_KEYWORDS.any { upper.contains(it) }
     }
 
-    private fun isLoggableTag(tag: String?): Boolean {
-        if (tag.isNullOrEmpty()) return false
-        val upper = tag.uppercase()
-        return upper.contains("VT") ||
-            upper.contains("VIDEO_CALL") ||
-            upper.contains("EFFECT") ||
-            upper.contains("FRAMING") ||
-            upper.contains("REACTION") ||
-            upper.contains("TONE") ||
-            upper.contains("LIGHT") ||
-            upper.contains("AI_VERSION")
-    }
-
-    private fun spoofHardwareForVtCamera(lpparam: XC_LoadPackage.LoadPackageParam) {
+    private fun spoofHardware(lpparam: XC_LoadPackage.LoadPackageParam) {
         runCatching {
             XposedHelpers.setStaticObjectField(Build::class.java, "MODEL", "SM-S948B")
             XposedHelpers.setStaticObjectField(Build::class.java, "DEVICE", "pa3q")
@@ -124,32 +126,22 @@ class MainHook : IXposedHookLoadPackage {
             lpparam.classLoader
         ) ?: return
 
-        val pkg = lpparam.packageName
+        val isVt = lpparam.packageName == VT_PKG
 
         runCatching {
             XposedBridge.hookAllMethods(floatingClass, "getBoolean", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val tag = param.args.firstOrNull() as? String ?: return
-                    if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
-                        XposedBridge.log("$TAG [$pkg][FF-Bool] $tag = ${param.result}")
-                    }
-                    if (isRelevantTag(tag)) {
-                        param.result = true
-                    }
+                    if (isVt) XposedBridge.log("$TAG [VT][FF-Bool] $tag = ${param.result}")
+                    if (isRelevantTag(tag)) param.result = true
                 }
             })
-        }.onFailure {
-            XposedBridge.log("$TAG [$pkg] getBoolean hook err: ${it.message}")
-        }
 
-        runCatching {
             XposedBridge.hookAllMethods(floatingClass, "getInteger", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val tag = param.args.firstOrNull() as? String ?: return
-                    if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
-                        XposedBridge.log("$TAG [$pkg][FF-Int] $tag = ${param.result}")
-                    }
-                    if (tag.contains("AI_VERSION", ignoreCase = true)) {
+                    if (isVt) XposedBridge.log("$TAG [VT][FF-Int] $tag = ${param.result}")
+                    if (tag.contains("AI_VERSION", true)) {
                         param.result = 20261
                     } else if (isRelevantTag(tag)) {
                         val cur = (param.result as? Int) ?: 0
@@ -157,24 +149,18 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
             })
-        }.onFailure {
-            XposedBridge.log("$TAG [$pkg] getInteger hook err: ${it.message}")
-        }
 
-        runCatching {
             XposedBridge.hookAllMethods(floatingClass, "getString", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val tag = param.args.firstOrNull() as? String ?: return
                     val cur = param.result as? String
-                    if ((pkg == VT_PKG || pkg == SYSUI_PKG) && isLoggableTag(tag)) {
-                        XposedBridge.log("$TAG [$pkg][FF-Str] $tag = '$cur'")
-                    }
-                    if (tag.contains("AI_VERSION", ignoreCase = true)) {
+                    if (isVt) XposedBridge.log("$TAG [VT][FF-Str] $tag = '$cur'")
+                    if (tag.contains("AI_VERSION", true)) {
                         param.result = "20261"
-                    } else if (tag.contains("CONFIG_VIDEO_CALL_EFFECT", ignoreCase = true)) {
+                    } else if (tag.contains("CONFIG_VIDEO_CALL_EFFECT", true)) {
                         param.result = "V4"
                     } else if (isRelevantTag(tag)) {
-                        if (cur.isNullOrEmpty() || cur.equals("FALSE", ignoreCase = true) ||
+                        if (cur.isNullOrEmpty() || cur.equals("FALSE", true) ||
                             cur.equals("V1", true) || cur.equals("V2", true) || cur.equals("V3", true)
                         ) {
                             param.result = "TRUE"
@@ -182,8 +168,6 @@ class MainHook : IXposedHookLoadPackage {
                     }
                 }
             })
-        }.onFailure {
-            XposedBridge.log("$TAG [$pkg] getString hook err: ${it.message}")
         }
     }
 
@@ -193,56 +177,67 @@ class MainHook : IXposedHookLoadPackage {
             lpparam.classLoader
         ) ?: return
 
+        val isVt = lpparam.packageName == VT_PKG
+
         runCatching {
             XposedBridge.hookAllMethods(cscClass, "getBoolean", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val tag = param.args.firstOrNull() as? String
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val tag = param.args.firstOrNull() as? String ?: return
+                    if (isVt) XposedBridge.log("$TAG [VT][CSC-Bool] $tag = ${param.result}")
                     if (isRelevantTag(tag)) param.result = true
+                }
+            })
+
+            XposedBridge.hookAllMethods(cscClass, "getString", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val tag = param.args.firstOrNull() as? String ?: return
+                    if (isVt) XposedBridge.log("$TAG [VT][CSC-Str] $tag = '${param.result}'")
                 }
             })
         }
     }
 
     @Suppress("DEPRECATION")
-    private fun scanAndHookEffectClasses(lpparam: XC_LoadPackage.LoadPackageParam) {
-        val pkg = lpparam.packageName
+    private fun hookAllVtCameraClasses(lpparam: XC_LoadPackage.LoadPackageParam) {
         val apkPaths = buildList {
             lpparam.appInfo?.sourceDir?.let { add(it) }
             lpparam.appInfo?.splitSourceDirs?.let { addAll(it) }
         }
         if (apkPaths.isEmpty()) return
 
+        val skipPrefixes = listOf(
+            "android.", "androidx.", "kotlin.", "kotlinx.",
+            "com.google.", "org.jetbrains.", "com.samsung.android.sdk."
+        )
+
         runCatching {
-            val targetClasses = mutableListOf<Class<*>>()
+            val appClasses = mutableListOf<Class<*>>()
             for (path in apkPaths) {
                 val dexFile = DexFile(path)
                 val entries = dexFile.entries()
                 while (entries.hasMoreElements()) {
                     val name = entries.nextElement()
-                    val matchesPkg = if (pkg == VT_PKG) {
-                        name.contains("vtcamera", ignoreCase = true) || !name.contains('.')
-                    } else {
-                        name.contains("vtcamera", ignoreCase = true) ||
-                            name.contains("videocalleffect", ignoreCase = true) ||
-                            name.contains("videoeffect", ignoreCase = true)
-                    }
-                    if (matchesPkg) {
-                        XposedHelpers.findClassIfExists(name, lpparam.classLoader)?.let {
-                            targetClasses.add(it)
-                        }
+                    if (skipPrefixes.any { name.startsWith(it) }) continue
+                    XposedHelpers.findClassIfExists(name, lpparam.classLoader)?.let {
+                        appClasses.add(it)
                     }
                 }
                 dexFile.close()
             }
 
-            XposedBridge.log("$TAG [$pkg] Found ${targetClasses.size} vtcamera/effect classes")
+            XposedBridge.log("$TAG [VT] Total app classes scanned: ${appClasses.size}")
 
-            val enumClasses = targetClasses.filter { it.isEnum }.toSet()
-            for (enumCls in enumClasses) {
-                XposedBridge.log("$TAG [$pkg] Enum ${enumCls.name}: ${enumCls.enumConstants?.toList()}")
+            val effectEnums = mutableSetOf<Class<*>>()
+            for (clazz in appClasses) {
+                if (!clazz.isEnum) continue
+                val names = clazz.enumConstants?.map { it.toString() } ?: continue
+                if (names.count { it in EFFECT_MARKERS } >= 2) {
+                    effectEnums.add(clazz)
+                    XposedBridge.log("$TAG [VT] Found Effect Enum: ${clazz.name} -> $names")
+                }
             }
 
-            for (clazz in targetClasses) {
+            for (clazz in appClasses) {
                 for (method in clazz.declaredMethods) {
                     if (method.returnType != Boolean::class.javaPrimitiveType &&
                         method.returnType != Boolean::class.java
@@ -250,18 +245,34 @@ class MainHook : IXposedHookLoadPackage {
 
                     val params = method.parameterTypes
 
-                    if (Modifier.isStatic(method.modifiers) &&
-                        params.size == 1 &&
-                        params[0] in enumClasses
-                    ) {
+                    // 1. Method pada Enum itu sendiri (misal: EffectType.isSupported())
+                    if (clazz in effectEnums && params.isEmpty()) {
                         XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                            override fun beforeHookedMethod(param: MethodHookParam) {
-                                param.result = true
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                val enumName = param.thisObject?.toString() ?: return
+                                XposedBridge.log("$TAG [VT] Enum.${method.name}($enumName) = ${param.result}")
+                                if (enumName in TARGET_UNLOCK_EFFECTS) {
+                                    param.result = true
+                                }
                             }
                         })
-                        XposedBridge.log("$TAG [$pkg] Hooked Enum check: ${clazz.name}.${method.name}")
                     }
 
+                    // 2. Method static yang menerima EffectEnum: (EffectEnum) atau (Context, EffectEnum)
+                    val enumParamIndex = params.indexOfFirst { it in effectEnums }
+                    if (Modifier.isStatic(method.modifiers) && enumParamIndex >= 0 && params.size <= 2) {
+                        XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                val enumVal = param.args.getOrNull(enumParamIndex)?.toString() ?: return
+                                XposedBridge.log("$TAG [VT] ${clazz.name}.${method.name}($enumVal) = ${param.result}")
+                                if (enumVal in TARGET_UNLOCK_EFFECTS) {
+                                    param.result = true
+                                }
+                            }
+                        })
+                    }
+
+                    // 3. Whitelist aplikasi khusus WhatsApp, Instagram, TikTok
                     if (params.size == 1 && params[0] == String::class.java) {
                         val mName = method.name
                         if (!mName.contains("Block", true) &&
@@ -279,10 +290,26 @@ class MainHook : IXposedHookLoadPackage {
                             })
                         }
                     }
+
+                    // 4. Hook getter dukungan fitur eksplisit (jika tidak ter-obfuscate)
+                    if (params.isEmpty() || (params.size == 1 && params[0] == Context::class.java)) {
+                        val mName = method.name
+                        val isSupportCheck = (mName.startsWith("is") || mName.startsWith("has") || mName.startsWith("can")) &&
+                            (mName.contains("Support", true) || mName.contains("Available", true) ||
+                                mName.contains("Reaction", true) || mName.contains("ColorTone", true) ||
+                                mName.contains("ShowMe", true) || mName.contains("LightUp", true))
+                        if (isSupportCheck) {
+                            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                                override fun beforeHookedMethod(param: MethodHookParam) {
+                                    param.result = true
+                                }
+                            })
+                        }
+                    }
                 }
             }
         }.onFailure {
-            XposedBridge.log("$TAG [$pkg] DEX scan error: ${it.message}")
+            XposedBridge.log("$TAG [VT] Scan error: ${it.message}")
         }
     }
 }
