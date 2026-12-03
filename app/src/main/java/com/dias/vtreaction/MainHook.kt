@@ -1,5 +1,7 @@
 package com.dias.vtreaction
 
+import android.view.View
+import android.widget.ImageView
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -74,6 +76,13 @@ class MainHook : IXposedHookLoadPackage {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun formatArg(obj: Any?): String {
+        if (obj == null) return "null"
+        val eName = enumName(obj)
+        if (eName != null) return eName
+        return obj.toString()
     }
 
     private fun isTargetEnumName(name: String): Boolean {
@@ -207,10 +216,7 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 4. Atur n3.f secara presisi:
-        //    - t(...) -> true  (fitur didukung)
-        //    - n(...) -> 0     (View.VISIBLE, ubah dari 8 / View.GONE)
-        //    - s(...) -> false (tidak terkunci / tidak dimmed)
+        // 4. Atur n3.f secara presisi: t=true, n=0 (VISIBLE), s=false (ENABLED)
         val n3fClass = XposedHelpers.findClassIfExists("n3.f", cl)
         if (n3fClass != null) {
             hookN3FPrecise(n3fClass)
@@ -235,21 +241,36 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Pantau controller UI floating.view.h & f4.p saat tombol efek diklik
+        // 5. Buka gerbang izin fitur per-aplikasi pada s4.h (dipegang oleh s4.l.e & b5.c.e)
+        val s4hClass = XposedHelpers.findClassIfExists("s4.h", cl)
+        if (s4hClass != null) {
+            hookS4H(s4hClass, pkgFuncKeyClass, sevenFuncKeys)
+        }
+
+        // 6. Paksa seluruh ImageView[] ikon pada floating.view.h menjadi enabled & clickable
         val viewHClass = XposedHelpers.findClassIfExists(
             "com.samsung.android.vtcamerasettings.floating.view.h",
             cl
         )
         if (viewHClass != null) {
-            hookUiLogger(viewHClass, "ViewH")
+            hookFloatingViewH(viewHClass)
         }
 
+        // 7. Rekam semua pemanggilan pada controller f4.p & VsetInfoProvider saat ikon diketuk
         val f4pClass = XposedHelpers.findClassIfExists("f4.p", cl)
         if (f4pClass != null) {
-            hookUiLogger(f4pClass, "F4P")
+            hookTraceClass(f4pClass, "F4P")
         }
 
-        // 6. Perluas daftar fitur pada model PackagesInfo$PackageInfo
+        val provAClass = XposedHelpers.findClassIfExists(
+            "com.samsung.android.vtcamerasettings.provider.a",
+            cl
+        )
+        if (provAClass != null) {
+            hookTraceClass(provAClass, "Provider")
+        }
+
+        // 8. Perluas daftar fitur pada model PackagesInfo$PackageInfo
         val pkgInfoClass = XposedHelpers.findClassIfExists(PKG_INFO_CLASS, cl)
         if (pkgInfoClass != null) {
             hookPackageInfo(pkgInfoClass)
@@ -278,23 +299,17 @@ class MainHook : IXposedHookLoadPackage {
                                     "t" -> {
                                         if (orig is Boolean && !orig) {
                                             param.result = true
-                                            logOnce("t_$eName", "[VT][N3F] t($eName) false -> true")
                                         }
                                     }
                                     "n" -> {
                                         if (orig is Int && orig != 0) {
                                             param.result = 0
-                                            logOnce("n_$eName", "[VT][N3F] n($eName) $orig -> 0 (VISIBLE)")
                                         }
                                     }
                                     "s" -> {
                                         if (orig is Boolean && orig) {
                                             param.result = false
-                                            logOnce("s_$eName", "[VT][N3F] s($eName) true -> false (ENABLED)")
                                         }
-                                    }
-                                    else -> {
-                                        logOnce("other_${mName}_$eName", "[VT][N3FOther] $mName($eName) = $orig")
                                     }
                                 }
                             }
@@ -306,25 +321,118 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookUiLogger(clazz: Class<*>, tagLabel: String) {
+    private fun hookS4H(
+        s4hClass: Class<*>,
+        pkgFuncKeyClass: Class<*>,
+        sevenFuncKeys: List<Any>
+    ) {
+        val cName: String = s4hClass.name ?: return
+        for (method in s4hClass.declaredMethods) {
+            val mName: String = method.name ?: continue
+            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
+            if (Modifier.isAbstract(method.modifiers)) continue
+
+            try {
+                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val args = param.args
+                        val res = param.result
+                        val argsStr = args?.joinToString(", ") { formatArg(it) } ?: ""
+                        logOnce("s4h_${mName}_$argsStr", "[VT][S4H] $cName.$mName($argsStr) -> $res")
+
+                        if (res is Boolean && !res && args != null) {
+                            for (a in args) {
+                                val eName = enumName(a)
+                                if ((eName != null && isTargetEnumName(eName)) ||
+                                    (a is String && a in EXTRA_FUNC_STRINGS)
+                                ) {
+                                    param.result = true
+                                    logOnce("s4h_fix_${mName}_$argsStr", "[VT][S4HFix] $cName.$mName($argsStr) -> true")
+                                }
+                            }
+                        } else if (res is Collection<*>) {
+                            val merged = LinkedHashSet<Any>()
+                            var isFuncEnum = false
+                            var isStrList = false
+                            for (item in res) {
+                                if (item != null) {
+                                    merged.add(item)
+                                    if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
+                                    if (item == "background" || item == "beauty" || item == "autoFraming") {
+                                        isStrList = true
+                                    }
+                                }
+                            }
+                            if (isFuncEnum || isStrList) {
+                                if (isFuncEnum) merged.addAll(sevenFuncKeys)
+                                if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
+                                param.result = if (res is Set<*>) merged else ArrayList(merged)
+                                logOnce("s4h_col_$mName", "[VT][S4HFix] Expanded $cName.$mName -> ${merged.size}")
+                            }
+                        }
+                    }
+                })
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hookFloatingViewH(viewHClass: Class<*>) {
+        for (method in viewHClass.declaredMethods) {
+            val mName: String = method.name ?: continue
+            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
+            if (Modifier.isAbstract(method.modifiers)) continue
+
+            try {
+                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val inst = param.thisObject ?: return
+                        for (f in inst.javaClass.declaredFields) {
+                            if (Modifier.isStatic(f.modifiers)) continue
+                            try {
+                                f.isAccessible = true
+                                val v = f.get(inst)
+                                if (v is Array<*>) {
+                                    val fName: String = f.name ?: "arr"
+                                    val sb = StringBuilder()
+                                    for (i in v.indices) {
+                                        val el = v[i]
+                                        if (el is View) {
+                                            if (!el.isEnabled) el.isEnabled = true
+                                            if (!el.isClickable) el.isClickable = true
+                                            if (el.alpha < 1.0f) el.alpha = 1.0f
+                                            if (el is ImageView) {
+                                                sb.append("[$i:vis=${el.visibility},en=${el.isEnabled},clk=${el.isClickable},desc=${el.contentDescription}] ")
+                                            }
+                                        }
+                                    }
+                                    if (sb.isNotEmpty()) {
+                                        logOnce("vh_state_$fName", "[VT][ViewHState] $fName -> $sb")
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                })
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hookTraceClass(clazz: Class<*>, tagLabel: String) {
         val cName: String = clazz.name ?: return
         for (method in clazz.declaredMethods) {
             val mName: String = method.name ?: continue
             if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
             if (Modifier.isAbstract(method.modifiers)) continue
+
             try {
                 XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val args = param.args ?: return
-                        for (a in args) {
-                            val eName = enumName(a)
-                            if (eName != null && isTargetEnumName(eName)) {
-                                logOnce(
-                                    "${tagLabel}_${mName}_$eName",
-                                    "[VT][$tagLabel] $cName.$mName($eName) -> ${param.result}"
-                                )
-                            }
-                        }
+                        val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
+                        val resStr = formatArg(param.result)
+                        logOnce("${tagLabel}_${mName}_$argsStr", "[VT][$tagLabel] $cName.$mName($argsStr) -> $resStr")
                     }
                 })
             } catch (_: Throwable) {
