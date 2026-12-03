@@ -7,6 +7,7 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -22,6 +23,7 @@ class MainHook : IXposedHookLoadPackage {
 
         private val loggedKeys = ConcurrentHashMap.newKeySet<String>()
         private val hookedClasses = ConcurrentHashMap.newKeySet<String>()
+        private val clickTraceCounter = AtomicInteger(0)
         private val inIconClick = ThreadLocal<Boolean>()
         private var injectingOnlyMe = false
 
@@ -69,6 +71,12 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun logClick(msg: String) {
+        if (clickTraceCounter.incrementAndGet() <= 120) {
+            XposedBridge.log("$TAG $msg")
+        }
+    }
+
     private fun enumName(obj: Any?): String? {
         if (obj == null || !obj.javaClass.isEnum) return null
         return try {
@@ -89,6 +97,45 @@ class MainHook : IXposedHookLoadPackage {
         return name in TARGET_UI_FEATURE_KEYS ||
             name in TARGET_BOOLEAN_KEYS ||
             name in TARGET_FUNC_KEYS
+    }
+
+    private fun findEnabledIconState(enumObj: Any): Any? {
+        val enumCls = enumObj.javaClass
+        if (!enumCls.isEnum) return null
+        val constants = enumCls.enumConstants ?: return null
+
+        val allNames = ArrayList<String>()
+        for (c in constants) {
+            val n = enumName(c)
+            if (n != null) allNames.add(n)
+        }
+        logOnce("icon_enum_${enumCls.name}", "[VT][IconStateEnum] ${enumCls.name} = $allNames")
+
+        val preferred = listOf(
+            "ICON_OFF",
+            "ICON_ENABLE",
+            "ICON_ENABLED",
+            "ICON_NORMAL",
+            "ICON_DEFAULT",
+            "ICON_UNSELECTED"
+        )
+        for (targetName in preferred) {
+            for (c in constants) {
+                if (c != null && enumName(c) == targetName) {
+                    return c
+                }
+            }
+        }
+
+        for (c in constants) {
+            if (c != null) {
+                val n = enumName(c) ?: continue
+                if (n.indexOf("DISABLE") < 0 && n.indexOf("DIM") < 0 && n.indexOf("ON") < 0 && n.indexOf("SELECT") < 0) {
+                    return c
+                }
+            }
+        }
+        return null
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -202,7 +249,7 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 4. Kunci mati n3.f secara presisi: t=true, n=0 (VISIBLE), s=false (ENABLED)
+        // 4. Kunci n3.f secara presisi: t=true, n=0 (VISIBLE), s=false (ENABLED)
         val n3fClass = XposedHelpers.findClassIfExists("n3.f", cl)
         if (n3fClass != null) {
             hookN3FPrecise(n3fClass)
@@ -227,25 +274,36 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Buka kunci model tombol l4.* (IconItem)
+        // 5. Buka kunci status ICON_DISABLE pada model tombol l4.* (terutama l4.e)
         for (ch in 'a'..'z') {
             val l4Cls = XposedHelpers.findClassIfExists("l4.$ch", cl) ?: continue
             hookIconItemModel(l4Cls)
         }
 
-        // 6. Hook listener tombol floating.view.iconView.* tanpa mengganggu n3.f
+        // 6. Hook listener & komponen floating.view.iconView.* (termasuk IconView)
+        val iconViewDirect = XposedHelpers.findClassIfExists(
+            "com.samsung.android.vtcamerasettings.floating.view.iconView.IconView",
+            cl
+        )
+        if (iconViewDirect != null) {
+            hookIconClass(iconViewDirect)
+        }
         for (ch in 'a'..'z') {
             val icCls = XposedHelpers.findClassIfExists(
                 "com.samsung.android.vtcamerasettings.floating.view.iconView.$ch",
                 cl
             ) ?: continue
-            hookIconListener(icCls)
+            hookIconClass(icCls)
         }
 
-        // 7. Pantau 5 pengontrol efek utama (b5.b, b5.c, b5.d, b5.e, b5.g) untuk melihat apakah aktivasi masuk
-        for (ch in listOf('b', 'c', 'd', 'e', 'g')) {
-            val b5Cls = XposedHelpers.findClassIfExists("b5.$ch", cl) ?: continue
-            hookEffectController(b5Cls)
+        // 7. Pantau controller efek (q4.a, b5.*, s4.*, r4.*, t4.*) saat ikon diketuk
+        for (prefix in listOf("q4.", "b5.", "r4.", "t4.", "f4.", "s4.")) {
+            for (ch in 'a'..'z') {
+                val clsName = "$prefix$ch"
+                if (clsName == "s4.a" || clsName == "s4.e" || clsName == "s4.l" || clsName == "t4.f") continue
+                val ctrlCls = XposedHelpers.findClassIfExists(clsName, cl) ?: continue
+                hookClickFlowLogger(ctrlCls)
+            }
         }
 
         // 8. Perluas daftar fitur pada model PackagesInfo$PackageInfo
@@ -293,9 +351,24 @@ class MainHook : IXposedHookLoadPackage {
 
         try {
             XposedBridge.hookAllConstructors(clazz, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val args = param.args ?: return
+                    for (i in args.indices) {
+                        val a = args[i] ?: continue
+                        val eName = enumName(a)
+                        if (eName != null && eName.indexOf("DISABLE") >= 0) {
+                            val replacement = findEnabledIconState(a)
+                            if (replacement != null) {
+                                args[i] = replacement
+                                logOnce("l4_ctor_$eName", "[VT][L4Unlock] Constructor $eName -> ${enumName(replacement)}")
+                            }
+                        }
+                    }
+                }
+
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val inst = param.thisObject ?: return
-                    patchIconItemFields(inst)
+                    unlockIconItemFields(inst)
                 }
             })
         } catch (_: Throwable) {
@@ -308,12 +381,33 @@ class MainHook : IXposedHookLoadPackage {
 
             try {
                 XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val args = param.args ?: return
+                        for (i in args.indices) {
+                            val a = args[i] ?: continue
+                            val eName = enumName(a)
+                            if (eName != null && eName.indexOf("DISABLE") >= 0) {
+                                val replacement = findEnabledIconState(a)
+                                if (replacement != null) {
+                                    args[i] = replacement
+                                    logOnce("l4_arg_${mName}_$eName", "[VT][L4Unlock] $cName.$mName arg $eName -> ${enumName(replacement)}")
+                                }
+                            }
+                        }
+                    }
+
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val inst = param.thisObject
-                        if (inst != null) patchIconItemFields(inst)
-                        if (param.result is Boolean && param.result == false) {
-                            param.result = true
-                            logOnce("l4_fix_${cName}_$mName", "[VT][L4Fix] $cName.$mName() false -> true")
+                        if (inst != null) unlockIconItemFields(inst)
+
+                        val res = param.result ?: return
+                        val eName = enumName(res)
+                        if (eName != null && eName.indexOf("DISABLE") >= 0) {
+                            val replacement = findEnabledIconState(res)
+                            if (replacement != null) {
+                                param.result = replacement
+                                logOnce("l4_ret_${mName}_$eName", "[VT][L4Unlock] $cName.$mName() ret $eName -> ${enumName(replacement)}")
+                            }
                         }
                     }
                 })
@@ -322,36 +416,36 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun patchIconItemFields(inst: Any) {
+    private fun unlockIconItemFields(inst: Any) {
         val cls = inst.javaClass
-        val cName: String = cls.name ?: return
-        val parts = ArrayList<String>()
-
+        var featTag = ""
         for (f in cls.declaredFields) {
             if (Modifier.isStatic(f.modifiers)) continue
             try {
                 f.isAccessible = true
-                val fName: String = f.name ?: "f"
-                val v = f.get(inst)
-                parts.add("$fName=${formatArg(v)}")
-                if (v is Boolean && !v) {
-                    val lower: String = fName.lowercase()
-                    if (lower.indexOf("select") < 0 && lower.indexOf("active") < 0 && lower.indexOf("check") < 0) {
-                        f.setBoolean(inst, true)
+                val v = f.get(inst) ?: continue
+                val eName = enumName(v) ?: continue
+                if (isTargetEnumName(eName)) {
+                    featTag = eName
+                } else if (eName.indexOf("DISABLE") >= 0) {
+                    val replacement = findEnabledIconState(v)
+                    if (replacement != null) {
+                        f.set(inst, replacement)
+                        logOnce(
+                            "l4_fld_${featTag}_$eName",
+                            "[VT][L4Unlock] ${cls.simpleName}($featTag).${f.name}: $eName -> ${enumName(replacement)}"
+                        )
                     }
                 }
             } catch (_: Throwable) {
             }
         }
-
-        if (parts.isNotEmpty()) {
-            logOnce("l4_dump_$cName", "[VT][L4Model] $cName: ${parts.joinToString(", ")}")
-        }
     }
 
-    private fun hookIconListener(clazz: Class<*>) {
+    private fun hookIconClass(clazz: Class<*>) {
         val cName: String = clazz.name ?: return
         if (!hookedClasses.add(cName)) return
+        val shortName: String = clazz.simpleName ?: cName
 
         for (method in clazz.declaredMethods) {
             val mName: String = method.name ?: continue
@@ -364,6 +458,18 @@ class MainHook : IXposedHookLoadPackage {
                         if (mName == "onClick") {
                             inIconClick.set(true)
                         }
+                        val args = param.args ?: return
+                        for (i in args.indices) {
+                            val a = args[i] ?: continue
+                            val eName = enumName(a)
+                            if (eName != null && eName.indexOf("DISABLE") >= 0) {
+                                val replacement = findEnabledIconState(a)
+                                if (replacement != null) {
+                                    args[i] = replacement
+                                    logOnce("ic_arg_${shortName}_${mName}_$eName", "[VT][IconUnlock] $shortName.$mName arg $eName -> ${enumName(replacement)}")
+                                }
+                            }
+                        }
                     }
 
                     override fun afterHookedMethod(param: MethodHookParam) {
@@ -371,9 +477,9 @@ class MainHook : IXposedHookLoadPackage {
                             inIconClick.set(false)
                             return
                         }
-                        if (inIconClick.get() == true && param.result is Boolean && param.result == false) {
-                            param.result = true
-                            logOnce("ic_fix_${cName}_$mName", "[VT][IconFix] $cName.$mName false -> true")
+                        if (inIconClick.get() == true) {
+                            val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
+                            logClick("[VT][IconCall] $shortName.$mName($argsStr) -> ${formatArg(param.result)}")
                         }
                     }
                 })
@@ -382,7 +488,7 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookEffectController(clazz: Class<*>) {
+    private fun hookClickFlowLogger(clazz: Class<*>) {
         val cName: String = clazz.name ?: return
         if (!hookedClasses.add(cName)) return
 
@@ -396,10 +502,7 @@ class MainHook : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (inIconClick.get() == true) {
                             val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
-                            logOnce(
-                                "b5_${cName}_${mName}_$argsStr",
-                                "[VT][EffectCtrl] $cName.$mName($argsStr) -> ${formatArg(param.result)}"
-                            )
+                            logClick("[VT][Flow] $cName.$mName($argsStr) -> ${formatArg(param.result)}")
                         }
                     }
                 })
