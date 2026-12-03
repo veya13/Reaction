@@ -72,7 +72,7 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     private fun logClick(msg: String) {
-        if (clickTraceCounter.incrementAndGet() <= 120) {
+        if (clickTraceCounter.incrementAndGet() <= 160) {
             XposedBridge.log("$TAG $msg")
         }
     }
@@ -99,40 +99,15 @@ class MainHook : IXposedHookLoadPackage {
             name in TARGET_FUNC_KEYS
     }
 
-    private fun findEnabledIconState(enumObj: Any): Any? {
+    // Ubah ICON_DISABLE menjadi ICON_DIM (siap diklik / OFF normal, bukan menyala terus)
+    private fun findReadyIconState(enumObj: Any): Any? {
         val enumCls = enumObj.javaClass
         if (!enumCls.isEnum) return null
         val constants = enumCls.enumConstants ?: return null
 
-        val allNames = ArrayList<String>()
         for (c in constants) {
-            val n = enumName(c)
-            if (n != null) allNames.add(n)
-        }
-        logOnce("icon_enum_${enumCls.name}", "[VT][IconStateEnum] ${enumCls.name} = $allNames")
-
-        val preferred = listOf(
-            "ICON_OFF",
-            "ICON_ENABLE",
-            "ICON_ENABLED",
-            "ICON_NORMAL",
-            "ICON_DEFAULT",
-            "ICON_UNSELECTED"
-        )
-        for (targetName in preferred) {
-            for (c in constants) {
-                if (c != null && enumName(c) == targetName) {
-                    return c
-                }
-            }
-        }
-
-        for (c in constants) {
-            if (c != null) {
-                val n = enumName(c) ?: continue
-                if (n.indexOf("DISABLE") < 0 && n.indexOf("DIM") < 0 && n.indexOf("ON") < 0 && n.indexOf("SELECT") < 0) {
-                    return c
-                }
+            if (c != null && enumName(c) == "ICON_DIM") {
+                return c
             }
         }
         return null
@@ -274,13 +249,13 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Buka kunci status ICON_DISABLE pada model tombol l4.* (terutama l4.e)
+        // 5. Buka kunci model tombol l4.*: ubah ICON_DISABLE -> ICON_DIM
         for (ch in 'a'..'z') {
             val l4Cls = XposedHelpers.findClassIfExists("l4.$ch", cl) ?: continue
             hookIconItemModel(l4Cls)
         }
 
-        // 6. Hook listener & komponen floating.view.iconView.* (termasuk IconView)
+        // 6. Hook listener & komponen floating.view.iconView.* (ICON_DISABLE -> ICON_DIM)
         val iconViewDirect = XposedHelpers.findClassIfExists(
             "com.samsung.android.vtcamerasettings.floating.view.iconView.IconView",
             cl
@@ -296,17 +271,36 @@ class MainHook : IXposedHookLoadPackage {
             hookIconClass(icCls)
         }
 
-        // 7. Pantau controller efek (q4.a, b5.*, s4.*, r4.*, t4.*) saat ikon diketuk
-        for (prefix in listOf("q4.", "b5.", "r4.", "t4.", "f4.", "s4.")) {
+        // 7. Rekam eksekusi pengontrol efek (q4.a, t4.e, b5.*, r4.*) saat ikon diketuk
+        for (prefix in listOf("q4.", "t4.", "b5.", "r4.")) {
             for (ch in 'a'..'z') {
                 val clsName = "$prefix$ch"
-                if (clsName == "s4.a" || clsName == "s4.e" || clsName == "s4.l" || clsName == "t4.f") continue
+                if (clsName == "t4.f") continue
                 val ctrlCls = XposedHelpers.findClassIfExists(clsName, cl) ?: continue
                 hookClickFlowLogger(ctrlCls)
             }
         }
 
-        // 8. Perluas daftar fitur pada model PackagesInfo$PackageInfo
+        // 8. Pantau nilai SharedPreferences vset_* yang ditulis saat tombol diklik
+        val editorClass = XposedHelpers.findClassIfExists("android.app.SharedPreferencesImpl\$EditorImpl", cl)
+        if (editorClass != null) {
+            for (mName in listOf("putBoolean", "putInt", "putString")) {
+                try {
+                    XposedBridge.hookAllMethods(editorClass, mName, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val k = param.args?.getOrNull(0)?.toString() ?: ""
+                            if (k.indexOf("vset_") == 0) {
+                                val v = param.args?.getOrNull(1)
+                                logClick("[VT][VSetWrite] $mName($k, $v)")
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        // 9. Perluas daftar fitur pada model PackagesInfo$PackageInfo
         val pkgInfoClass = XposedHelpers.findClassIfExists(PKG_INFO_CLASS, cl)
         if (pkgInfoClass != null) {
             hookPackageInfo(pkgInfoClass)
@@ -355,13 +349,9 @@ class MainHook : IXposedHookLoadPackage {
                     val args = param.args ?: return
                     for (i in args.indices) {
                         val a = args[i] ?: continue
-                        val eName = enumName(a)
-                        if (eName != null && eName.indexOf("DISABLE") >= 0) {
-                            val replacement = findEnabledIconState(a)
-                            if (replacement != null) {
-                                args[i] = replacement
-                                logOnce("l4_ctor_$eName", "[VT][L4Unlock] Constructor $eName -> ${enumName(replacement)}")
-                            }
+                        if (enumName(a) == "ICON_DISABLE") {
+                            val replacement = findReadyIconState(a)
+                            if (replacement != null) args[i] = replacement
                         }
                     }
                 }
@@ -385,13 +375,9 @@ class MainHook : IXposedHookLoadPackage {
                         val args = param.args ?: return
                         for (i in args.indices) {
                             val a = args[i] ?: continue
-                            val eName = enumName(a)
-                            if (eName != null && eName.indexOf("DISABLE") >= 0) {
-                                val replacement = findEnabledIconState(a)
-                                if (replacement != null) {
-                                    args[i] = replacement
-                                    logOnce("l4_arg_${mName}_$eName", "[VT][L4Unlock] $cName.$mName arg $eName -> ${enumName(replacement)}")
-                                }
+                            if (enumName(a) == "ICON_DISABLE") {
+                                val replacement = findReadyIconState(a)
+                                if (replacement != null) args[i] = replacement
                             }
                         }
                     }
@@ -401,13 +387,9 @@ class MainHook : IXposedHookLoadPackage {
                         if (inst != null) unlockIconItemFields(inst)
 
                         val res = param.result ?: return
-                        val eName = enumName(res)
-                        if (eName != null && eName.indexOf("DISABLE") >= 0) {
-                            val replacement = findEnabledIconState(res)
-                            if (replacement != null) {
-                                param.result = replacement
-                                logOnce("l4_ret_${mName}_$eName", "[VT][L4Unlock] $cName.$mName() ret $eName -> ${enumName(replacement)}")
-                            }
+                        if (enumName(res) == "ICON_DISABLE") {
+                            val replacement = findReadyIconState(res)
+                            if (replacement != null) param.result = replacement
                         }
                     }
                 })
@@ -427,13 +409,13 @@ class MainHook : IXposedHookLoadPackage {
                 val eName = enumName(v) ?: continue
                 if (isTargetEnumName(eName)) {
                     featTag = eName
-                } else if (eName.indexOf("DISABLE") >= 0) {
-                    val replacement = findEnabledIconState(v)
+                } else if (eName == "ICON_DISABLE") {
+                    val replacement = findReadyIconState(v)
                     if (replacement != null) {
                         f.set(inst, replacement)
                         logOnce(
-                            "l4_fld_${featTag}_$eName",
-                            "[VT][L4Unlock] ${cls.simpleName}($featTag).${f.name}: $eName -> ${enumName(replacement)}"
+                            "l4_dim_$featTag",
+                            "[VT][L4Ready] ${cls.simpleName}($featTag).${f.name}: ICON_DISABLE -> ICON_DIM"
                         )
                     }
                 }
@@ -461,13 +443,9 @@ class MainHook : IXposedHookLoadPackage {
                         val args = param.args ?: return
                         for (i in args.indices) {
                             val a = args[i] ?: continue
-                            val eName = enumName(a)
-                            if (eName != null && eName.indexOf("DISABLE") >= 0) {
-                                val replacement = findEnabledIconState(a)
-                                if (replacement != null) {
-                                    args[i] = replacement
-                                    logOnce("ic_arg_${shortName}_${mName}_$eName", "[VT][IconUnlock] $shortName.$mName arg $eName -> ${enumName(replacement)}")
-                                }
+                            if (enumName(a) == "ICON_DISABLE") {
+                                val replacement = findReadyIconState(a)
+                                if (replacement != null) args[i] = replacement
                             }
                         }
                     }
