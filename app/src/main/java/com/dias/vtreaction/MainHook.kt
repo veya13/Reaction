@@ -1,7 +1,5 @@
 package com.dias.vtreaction
 
-import android.view.View
-import android.widget.ImageView
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -24,7 +22,8 @@ class MainHook : IXposedHookLoadPackage {
             "com.samsung.android.vtcamerasettings.model.entity.PackagesInfo\$PackageInfo"
 
         private val loggedKeys = ConcurrentHashMap.newKeySet<String>()
-        private val clickLogCounter = AtomicInteger(0)
+        private val traceCounter = AtomicInteger(0)
+        private val activeClickFeature = ThreadLocal<String?>()
         private var injectingOnlyMe = false
 
         private val TARGET_UI_FEATURE_KEYS = setOf(
@@ -71,8 +70,8 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun logClick(msg: String) {
-        if (clickLogCounter.incrementAndGet() <= 80) {
+    private fun logTrace(msg: String) {
+        if (traceCounter.incrementAndGet() <= 120) {
             XposedBridge.log("$TAG $msg")
         }
     }
@@ -90,9 +89,6 @@ class MainHook : IXposedHookLoadPackage {
         if (obj == null) return "null"
         val eName = enumName(obj)
         if (eName != null) return eName
-        if (obj is View) {
-            return "${obj.javaClass.simpleName}(id=${obj.id},vis=${obj.visibility},en=${obj.isEnabled},clk=${obj.hasOnClickListeners()})"
-        }
         return obj.toString()
     }
 
@@ -252,53 +248,31 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Periksa & aktifkan parent container dari 8 tombol di floating.view.h, serta lacak method kliknya
-        val viewHClass = XposedHelpers.findClassIfExists(
-            "com.samsung.android.vtcamerasettings.floating.view.h",
-            cl
-        )
-        if (viewHClass != null) {
-            hookFloatingViewH(viewHClass)
-        }
-
+        // 5. Buka allowlist di dalam floating.view.s & f4.p, serta lacak eksekusi di dalam s.l(...)
         val viewSClass = XposedHelpers.findClassIfExists(
             "com.samsung.android.vtcamerasettings.floating.view.s",
             cl
         )
         if (viewSClass != null) {
-            hookViewController(viewSClass, "ViewS")
+            hookViewS(viewSClass, pkgFuncKeyClass, sevenFuncKeys, booleanKeyClass, sevenBoolKeys)
         }
 
-        val viewNClass = XposedHelpers.findClassIfExists(
-            "com.samsung.android.vtcamerasettings.floating.view.n",
-            cl
+        val f4pClass = XposedHelpers.findClassIfExists("f4.p", cl)
+        if (f4pClass != null) {
+            hookClickTargetClass(f4pClass, "F4P", pkgFuncKeyClass, sevenFuncKeys, booleanKeyClass, sevenBoolKeys)
+        }
+
+        // 6. Lacak seluruh kelas pengelola state/efek saat tombol efek diketuk (activeClickFeature != null)
+        val internalClasses = listOf(
+            "s4.e", "s4.h", "s4.l", "t4.e", "t4.f", "r4.e", "n3.f",
+            "q4.a", "b5.b", "b5.c", "b5.d", "b5.e", "b5.g",
+            "com.samsung.android.vtcamerasettings.floating.view.h",
+            "com.samsung.android.vtcamerasettings.floating.view.d",
+            "com.samsung.android.vtcamerasettings.floating.view.f"
         )
-        if (viewNClass != null) {
-            hookViewController(viewNClass, "ViewN")
-        }
-
-        // 6. Pantau View.setOnClickListener untuk menangkap lambda listener milik floating.view.*
-        try {
-            XposedHelpers.findAndHookMethod(
-                View::class.java,
-                "setOnClickListener",
-                View.OnClickListener::class.java,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val listener = param.args?.getOrNull(0) ?: return
-                        val lCls: String = listener.javaClass.name ?: return
-                        if (lCls.startsWith("com.samsung.android.vtcamerasettings.floating.view.")) {
-                            val v = param.thisObject as? View
-                            logOnce(
-                                "setclk_${lCls}_${v?.id}",
-                                "[VT][SetClick] view=${v?.javaClass?.simpleName}(id=${v?.id}) -> listener=$lCls"
-                            )
-                            hookListenerClass(listener.javaClass)
-                        }
-                    }
-                }
-            )
-        } catch (_: Throwable) {
+        for (clsName in internalClasses) {
+            val clazz = XposedHelpers.findClassIfExists(clsName, cl) ?: continue
+            hookClickTracer(clazz)
         }
 
         // 7. Perluas daftar fitur pada model PackagesInfo$PackageInfo
@@ -340,46 +314,52 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookFloatingViewH(viewHClass: Class<*>) {
-        for (method in viewHClass.declaredMethods) {
+    private fun hookViewS(
+        viewSClass: Class<*>,
+        pkgFuncKeyClass: Class<*>,
+        sevenFuncKeys: List<Any>,
+        booleanKeyClass: Class<*>,
+        sevenBoolKeys: List<Any>
+    ) {
+        for (method in viewSClass.declaredMethods) {
             val mName: String = method.name ?: continue
             if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
             if (Modifier.isAbstract(method.modifiers)) continue
 
             try {
                 XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
-                        logClick("[VT][ViewHCall] $mName($argsStr) -> ${formatArg(param.result)}")
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val inst = param.thisObject
+                        if (inst != null) {
+                            expandObjectFeatureFields(
+                                inst,
+                                "ViewS",
+                                pkgFuncKeyClass,
+                                sevenFuncKeys,
+                                booleanKeyClass,
+                                sevenBoolKeys
+                            )
+                        }
 
-                        val inst = param.thisObject ?: return
-                        for (f in inst.javaClass.declaredFields) {
-                            if (Modifier.isStatic(f.modifiers)) continue
-                            try {
-                                f.isAccessible = true
-                                val v = f.get(inst)
-                                if (v is Array<*>) {
-                                    val fName: String = f.name ?: "arr"
-                                    val sb = StringBuilder()
-                                    for (i in v.indices) {
-                                        val el = v[i]
-                                        if (el is ImageView) {
-                                            val parentView = el.parent as? View
-                                            if (parentView != null) {
-                                                if (!parentView.isEnabled) parentView.isEnabled = true
-                                                if (!parentView.isClickable) parentView.isClickable = true
-                                                if (parentView.alpha < 1.0f) parentView.alpha = 1.0f
-                                                sb.append(
-                                                    "[$i:pVis=${parentView.visibility},pEn=${parentView.isEnabled},pClk=${parentView.hasOnClickListeners()}] "
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (sb.isNotEmpty()) {
-                                        logOnce("vh_parent_$fName", "[VT][ParentBtn] $fName -> $sb")
-                                    }
-                                }
-                            } catch (_: Throwable) {
+                        if (mName == "l") {
+                            val firstArg = param.args?.firstOrNull()
+                            val featName = enumName(firstArg) ?: formatArg(firstArg)
+                            activeClickFeature.set(featName)
+                            logTrace("[VT][ClickEnter] ViewS.l($featName)")
+                        }
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val cur = activeClickFeature.get()
+                        if (mName == "l") {
+                            logTrace("[VT][ClickExit] ViewS.l($cur)")
+                            activeClickFeature.set(null)
+                        } else if (cur != null) {
+                            val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
+                            logTrace("[VT][InClick:$cur] ViewS.$mName($argsStr) -> ${formatArg(param.result)}")
+                            if (param.result is Boolean && param.result == false) {
+                                param.result = true
+                                logTrace("[VT][InClickFix:$cur] ViewS.$mName false -> true")
                             }
                         }
                     }
@@ -389,7 +369,51 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookViewController(clazz: Class<*>, label: String) {
+    private fun hookClickTargetClass(
+        clazz: Class<*>,
+        label: String,
+        pkgFuncKeyClass: Class<*>,
+        sevenFuncKeys: List<Any>,
+        booleanKeyClass: Class<*>,
+        sevenBoolKeys: List<Any>
+    ) {
+        for (method in clazz.declaredMethods) {
+            val mName: String = method.name ?: continue
+            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
+            if (Modifier.isAbstract(method.modifiers)) continue
+
+            try {
+                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val inst = param.thisObject ?: return
+                        expandObjectFeatureFields(
+                            inst,
+                            label,
+                            pkgFuncKeyClass,
+                            sevenFuncKeys,
+                            booleanKeyClass,
+                            sevenBoolKeys
+                        )
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val cur = activeClickFeature.get() ?: return
+                        val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
+                        logTrace("[VT][InClick:$cur] $label.$mName($argsStr) -> ${formatArg(param.result)}")
+                        if (param.result is Boolean && param.result == false) {
+                            param.result = true
+                            logTrace("[VT][InClickFix:$cur] $label.$mName false -> true")
+                        }
+                    }
+                })
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hookClickTracer(clazz: Class<*>) {
+        val cName: String = clazz.name ?: return
+        val shortName: String = clazz.simpleName ?: cName
         for (method in clazz.declaredMethods) {
             val mName: String = method.name ?: continue
             if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
@@ -398,15 +422,12 @@ class MainHook : IXposedHookLoadPackage {
             try {
                 XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val args = param.args ?: return
-                        for (a in args) {
-                            val eName = enumName(a)
-                            if (eName != null && isTargetEnumName(eName)) {
-                                logClick("[VT][$label] $mName($eName) -> ${formatArg(param.result)}")
-                                if (param.result is Boolean && param.result == false) {
-                                    param.result = true
-                                }
-                            }
+                        val cur = activeClickFeature.get() ?: return
+                        val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
+                        logTrace("[VT][InClick:$cur] $shortName.$mName($argsStr) -> ${formatArg(param.result)}")
+                        if (param.result is Boolean && param.result == false) {
+                            param.result = true
+                            logTrace("[VT][InClickFix:$cur] $shortName.$mName false -> true")
                         }
                     }
                 })
@@ -415,17 +436,68 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookListenerClass(listenerClass: Class<*>) {
-        val lName: String = listenerClass.name ?: return
-        if (!loggedKeys.add("hook_listener_$lName")) return
-        try {
-            XposedBridge.hookAllMethods(listenerClass, "onClick", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val v = param.args?.getOrNull(0) as? View
-                    logClick("[VT][ClickPath] $lName.onClick(view=${v?.javaClass?.simpleName},id=${v?.id})")
+    private fun expandObjectFeatureFields(
+        obj: Any,
+        label: String,
+        pkgFuncKeyClass: Class<*>,
+        sevenFuncKeys: List<Any>,
+        booleanKeyClass: Class<*>,
+        sevenBoolKeys: List<Any>
+    ) {
+        for (f in obj.javaClass.declaredFields) {
+            if (Modifier.isStatic(f.modifiers)) continue
+            try {
+                f.isAccessible = true
+                val fName: String = f.name ?: "f"
+                val v = f.get(obj) ?: continue
+                logOnce("fld_${label}_$fName", "[VT][${label}Field] $fName (${v.javaClass.simpleName}) = $v")
+
+                if (v is Collection<*>) {
+                    val merged = LinkedHashSet<Any>()
+                    var isUiEnum = false
+                    var isFuncEnum = false
+                    var isBoolEnum = false
+                    var isStrList = false
+                    var uiEnumClass: Class<*>? = null
+
+                    for (item in v) {
+                        if (item != null) {
+                            merged.add(item)
+                            val eName = enumName(item)
+                            if (eName != null && eName in TARGET_UI_FEATURE_KEYS) {
+                                isUiEnum = true
+                                uiEnumClass = item.javaClass
+                            }
+                            if (pkgFuncKeyClass.isInstance(item)) isFuncEnum = true
+                            if (booleanKeyClass.isInstance(item)) isBoolEnum = true
+                            if (item == "background" || item == "beauty" || item == "autoFraming") {
+                                isStrList = true
+                            }
+                        }
+                    }
+
+                    if (isUiEnum || isFuncEnum || isBoolEnum || isStrList) {
+                        if (isUiEnum && uiEnumClass != null) {
+                            uiEnumClass.enumConstants?.forEach { c ->
+                                if (c != null) {
+                                    val cn = enumName(c)
+                                    if (cn != null && cn in TARGET_UI_FEATURE_KEYS) {
+                                        merged.add(c)
+                                    }
+                                }
+                            }
+                        }
+                        if (isFuncEnum) merged.addAll(sevenFuncKeys)
+                        if (isBoolEnum) merged.addAll(sevenBoolKeys)
+                        if (isStrList) merged.addAll(EXTRA_FUNC_STRINGS)
+
+                        val replacement: Any = if (v is Set<*>) merged else ArrayList(merged)
+                        f.set(obj, replacement)
+                        logOnce("fix_${label}_$fName", "[VT][${label}Fix] $fName -> ${merged.size}")
+                    }
                 }
-            })
-        } catch (_: Throwable) {
+            } catch (_: Throwable) {
+            }
         }
     }
 
