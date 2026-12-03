@@ -207,10 +207,10 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 4. Kunci utama: buka n3.f.t(...) agar ketujuh fitur mengembalikan true
+        // 4. Buka SEMUA gerbang boolean di n3.f (bukan hanya .t) dan catat saat tombol diklik
         val n3fClass = XposedHelpers.findClassIfExists("n3.f", cl)
         if (n3fClass != null) {
-            hookN3F(n3fClass)
+            hookAllN3F(n3fClass)
         }
 
         val s4lClass = XposedHelpers.findClassIfExists("s4.l", cl)
@@ -223,7 +223,7 @@ class MainHook : IXposedHookLoadPackage {
                             val res = param.result ?: return
                             val rCls: String = res.javaClass.name ?: ""
                             if (rCls.startsWith("n3.")) {
-                                hookN3F(res.javaClass)
+                                hookAllN3F(res.javaClass)
                             }
                         }
                     })
@@ -232,21 +232,47 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Perluas daftar fitur pada model PackagesInfo$PackageInfo
+        // 5. Pantau controller klik efek (f4.p) saat ikon ditekan user
+        val f4pClass = XposedHelpers.findClassIfExists("f4.p", cl)
+        if (f4pClass != null) {
+            for (method in f4pClass.declaredMethods) {
+                val mName: String = method.name ?: continue
+                if (Modifier.isAbstract(method.modifiers)) continue
+                try {
+                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val args = param.args ?: return
+                            for (a in args) {
+                                val eName = enumName(a)
+                                if (eName != null && isTargetEnumName(eName)) {
+                                    logOnce("f4p_${mName}_$eName", "[VT][ClickCtrl] f4.p.$mName($eName) -> ${param.result}")
+                                    if (param.result is Boolean && param.result == false) {
+                                        param.result = true
+                                    }
+                                }
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        // 6. Perluas daftar fitur pada model PackagesInfo$PackageInfo
         val pkgInfoClass = XposedHelpers.findClassIfExists(PKG_INFO_CLASS, cl)
         if (pkgInfoClass != null) {
             hookPackageInfo(pkgInfoClass)
         }
     }
 
-    private fun hookN3F(n3fClass: Class<*>) {
+    private fun hookAllN3F(n3fClass: Class<*>) {
         val clsName: String = n3fClass.name ?: return
-        if (!loggedKeys.add("hooked_$clsName")) return
-        XposedBridge.log("$TAG [VT] Hooked $clsName.t gatekeeper")
+        if (!loggedKeys.add("hooked_all_$clsName")) return
+        XposedBridge.log("$TAG [VT] Hooking all boolean gates in $clsName")
 
         for (method in n3fClass.declaredMethods) {
             val mName: String = method.name ?: continue
-            if (mName != "t") continue
+            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
             if (Modifier.isAbstract(method.modifiers)) continue
 
             try {
@@ -257,8 +283,11 @@ class MainHook : IXposedHookLoadPackage {
                             val eName = enumName(a)
                             if (eName != null && isTargetEnumName(eName)) {
                                 val orig = param.result
-                                param.result = true
-                                logOnce("n3ft_$eName", "[VT][N3FTFix] $clsName.t($eName) $orig -> true")
+                                logOnce("n3f_${mName}_$eName", "[VT][N3F] $clsName.$mName($eName) = $orig")
+                                if (orig is Boolean && !orig) {
+                                    param.result = true
+                                    logOnce("n3ffix_${mName}_$eName", "[VT][N3FFix] $clsName.$mName($eName) false -> true")
+                                }
                             }
                         }
                     }
