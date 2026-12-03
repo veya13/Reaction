@@ -1,5 +1,6 @@
 package com.dias.vtreaction
 
+import android.view.View
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -7,6 +8,7 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -22,6 +24,8 @@ class MainHook : IXposedHookLoadPackage {
 
         private val loggedKeys = ConcurrentHashMap.newKeySet<String>()
         private val hookedClasses = ConcurrentHashMap.newKeySet<String>()
+        private val clickTraceCounter = AtomicInteger(0)
+        private val inIconClick = ThreadLocal<Boolean>()
         private var injectingOnlyMe = false
 
         private val TARGET_UI_FEATURE_KEYS = setOf(
@@ -68,6 +72,12 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun logClick(msg: String) {
+        if (clickTraceCounter.incrementAndGet() <= 160) {
+            XposedBridge.log("$TAG $msg")
+        }
+    }
+
     private fun enumName(obj: Any?): String? {
         if (obj == null || !obj.javaClass.isEnum) return null
         return try {
@@ -81,6 +91,7 @@ class MainHook : IXposedHookLoadPackage {
         if (obj == null) return "null"
         val eName = enumName(obj)
         if (eName != null) return eName
+        if (obj is View) return "${obj.javaClass.simpleName}(id=${obj.id})"
         return obj.toString()
     }
 
@@ -226,39 +237,66 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Cetak 1-line stack trace saat ViewS.l(Feature) dipanggil untuk melihat pemanggil aslinya
-        val viewSClass = XposedHelpers.findClassIfExists(
-            "com.samsung.android.vtcamerasettings.floating.view.s",
+        // 5. Tangkap IconView & listener floating.view.iconView.* lewat setOnClickListener
+        try {
+            XposedHelpers.findAndHookMethod(
+                View::class.java,
+                "setOnClickListener",
+                View.OnClickListener::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val listener = param.args?.getOrNull(0) ?: return
+                        val lCls: String = listener.javaClass.name ?: return
+                        if (lCls.startsWith("com.samsung.android.vtcamerasettings.floating.view.iconView.")) {
+                            val viewObj = param.thisObject
+                            if (viewObj != null) {
+                                hookIconClass(viewObj.javaClass, true)
+                                dumpIconFields(viewObj, "IconView")
+                            }
+                            hookIconClass(listener.javaClass, true)
+                            dumpIconFields(listener, "IconListener")
+                        }
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+        }
+
+        // Hook seluruh kelas di paket floating.view.iconView.* (IconView & a..z)
+        val iconViewDirect = XposedHelpers.findClassIfExists(
+            "com.samsung.android.vtcamerasettings.floating.view.iconView.IconView",
             cl
         )
-        if (viewSClass != null) {
-            try {
-                XposedBridge.hookAllMethods(viewSClass, "l", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val feat = formatArg(param.args?.firstOrNull())
-                        logStackSingleLine("views_l_$feat", "ViewS.l($feat)")
-                    }
-                })
-            } catch (_: Throwable) {
+        if (iconViewDirect != null) {
+            hookIconClass(iconViewDirect, true)
+        }
+        for (ch in 'a'..'z') {
+            val icCls = XposedHelpers.findClassIfExists(
+                "com.samsung.android.vtcamerasettings.floating.view.iconView.$ch",
+                cl
+            )
+            if (icCls != null) {
+                hookIconClass(icCls, true)
             }
         }
 
-        // 6. Hook seluruh controller efek & FloatingService lintas thread (tanpa ThreadLocal)
-        val serviceClass = XposedHelpers.findClassIfExists(
-            "com.samsung.android.vtcamerasettings.floating.FloatingService",
-            cl
+        // 6. Rekam semua method yang dipanggil dari dalam iconView.b.onClick
+        val tracePrefixes = listOf(
+            "com.samsung.android.vtcamerasettings.floating.view.",
+            "f4.",
+            "s4.",
+            "r4.",
+            "n3.",
+            "b5.",
+            "q4.",
+            "t4."
         )
-        if (serviceClass != null) {
-            hookAsyncController(serviceClass)
-        }
-
-        val asyncPrefixes = listOf("q4.", "b5.", "r4.", "a4.", "i4.", "t4.", "f4.", "s4.")
-        for (prefix in asyncPrefixes) {
+        for (prefix in tracePrefixes) {
             for (ch in 'a'..'z') {
                 val clsName = "$prefix$ch"
                 if (clsName == "s4.a" || clsName == "s4.e" || clsName == "s4.l" || clsName == "t4.f") continue
                 val clazz = XposedHelpers.findClassIfExists(clsName, cl) ?: continue
-                hookAsyncController(clazz)
+                hookIconClass(clazz, false)
             }
         }
 
@@ -301,7 +339,7 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookAsyncController(startClass: Class<*>) {
+    private fun hookIconClass(startClass: Class<*>, isIconPkg: Boolean) {
         var curCls: Class<*>? = startClass
         while (curCls != null) {
             val cName: String = curCls.name ?: break
@@ -314,7 +352,8 @@ class MainHook : IXposedHookLoadPackage {
             }
 
             if (hookedClasses.add(cName)) {
-                val shortLabel = if (cName.endsWith(".FloatingService")) "FloatingService" else cName
+                val shortName: String = curCls.simpleName ?: cName
+                val prefix = if (isIconPkg) "icon." else cName.substringBeforeLast('.', "") + "."
                 for (method in curCls.declaredMethods) {
                     val mName: String = method.name ?: continue
                     if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
@@ -322,32 +361,33 @@ class MainHook : IXposedHookLoadPackage {
 
                     try {
                         XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                            override fun afterHookedMethod(param: MethodHookParam) {
-                                val args = param.args
-                                var hasTargetEnum = false
-                                if (args != null) {
-                                    for (a in args) {
-                                        val eName = enumName(a)
-                                        if (eName != null && isTargetEnumName(eName)) {
-                                            hasTargetEnum = true
-                                            break
-                                        }
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                if (isIconPkg && mName == "onClick") {
+                                    inIconClick.set(true)
+                                    val v = param.args?.getOrNull(0)
+                                    if (v != null) {
+                                        dumpIconFields(v, "ClickedIcon")
                                     }
+                                    logClick("[VT][IconTapStart] $shortName.onClick(${formatArg(v)})")
+                                }
+                            }
+
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                if (isIconPkg && mName == "onClick") {
+                                    logClick("[VT][IconTapEnd] $shortName.onClick")
+                                    inIconClick.set(false)
+                                    return
                                 }
 
-                                if (hasTargetEnum) {
-                                    val argsStr = args?.joinToString(", ") { formatArg(it) } ?: ""
+                                if (inIconClick.get() == true) {
+                                    val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
                                     val resStr = formatArg(param.result)
-                                    logOnce(
-                                        "ctrl_${shortLabel}_${mName}_$argsStr",
-                                        "[VT][Ctrl] $shortLabel.$mName($argsStr) -> $resStr"
-                                    )
+                                    logClick("[VT][InIconTap] $prefix$shortName.$mName($argsStr) -> $resStr")
+
+                                    // Jika di dalam onClick ada pengecekan boolean yang mengembalikan false, buka jadi true
                                     if (param.result is Boolean && param.result == false) {
                                         param.result = true
-                                        logOnce(
-                                            "ctrlfix_${shortLabel}_${mName}_$argsStr",
-                                            "[VT][CtrlFix] $shortLabel.$mName($argsStr) false -> true"
-                                        )
+                                        logClick("[VT][InIconTapFix] $prefix$shortName.$mName($argsStr) false -> true")
                                     }
                                 }
                             }
@@ -360,23 +400,33 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun logStackSingleLine(key: String, label: String) {
-        if (!loggedKeys.add(key)) return
-        val stack = Thread.currentThread().stackTrace
+    private fun dumpIconFields(obj: Any, tagLabel: String) {
+        val cls = obj.javaClass
+        val clsName: String = cls.name ?: return
+        var featureTag = "unknown"
         val parts = ArrayList<String>()
-        for (el in stack) {
-            val cls: String = el.className ?: continue
-            if (cls.startsWith("dalvik.") || cls.startsWith("java.") ||
-                cls.startsWith("de.robv.") || cls.startsWith("com.dias.") ||
-                cls.startsWith("i.LnRh.") || cls.startsWith("e2.") ||
-                cls.startsWith("c3.") || cls.startsWith("Vector_")
-            ) {
-                continue
+
+        for (f in cls.declaredFields) {
+            if (Modifier.isStatic(f.modifiers)) continue
+            try {
+                f.isAccessible = true
+                val fName: String = f.name ?: "f"
+                val v = f.get(obj)
+                val eName = enumName(v)
+                if (eName != null) {
+                    featureTag = eName
+                }
+                parts.add("$fName=${formatArg(v)}")
+            } catch (_: Throwable) {
             }
-            parts.add("$cls.${el.methodName}(${el.lineNumber})")
-            if (parts.size >= 8) break
         }
-        XposedBridge.log("$TAG [VT][SStack] $label: ${parts.joinToString(" <- ")}")
+
+        if (parts.isNotEmpty()) {
+            logOnce(
+                "dump_${tagLabel}_${clsName}_$featureTag",
+                "[VT][$tagLabel:$featureTag] (${cls.simpleName}) ${parts.joinToString(", ")}"
+            )
+        }
     }
 
     private fun hookPackageInfo(pkgInfoClass: Class<*>) {
