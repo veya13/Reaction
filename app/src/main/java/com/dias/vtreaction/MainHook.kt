@@ -207,10 +207,13 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 4. Buka SEMUA gerbang boolean di n3.f (bukan hanya .t) dan catat saat tombol diklik
+        // 4. Atur n3.f secara presisi:
+        //    - t(...) -> true  (fitur didukung)
+        //    - n(...) -> 0     (View.VISIBLE, ubah dari 8 / View.GONE)
+        //    - s(...) -> false (tidak terkunci / tidak dimmed)
         val n3fClass = XposedHelpers.findClassIfExists("n3.f", cl)
         if (n3fClass != null) {
-            hookAllN3F(n3fClass)
+            hookN3FPrecise(n3fClass)
         }
 
         val s4lClass = XposedHelpers.findClassIfExists("s4.l", cl)
@@ -223,7 +226,7 @@ class MainHook : IXposedHookLoadPackage {
                             val res = param.result ?: return
                             val rCls: String = res.javaClass.name ?: ""
                             if (rCls.startsWith("n3.")) {
-                                hookAllN3F(res.javaClass)
+                                hookN3FPrecise(res.javaClass)
                             }
                         }
                     })
@@ -232,30 +235,18 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Pantau controller klik efek (f4.p) saat ikon ditekan user
+        // 5. Pantau controller UI floating.view.h & f4.p saat tombol efek diklik
+        val viewHClass = XposedHelpers.findClassIfExists(
+            "com.samsung.android.vtcamerasettings.floating.view.h",
+            cl
+        )
+        if (viewHClass != null) {
+            hookUiLogger(viewHClass, "ViewH")
+        }
+
         val f4pClass = XposedHelpers.findClassIfExists("f4.p", cl)
         if (f4pClass != null) {
-            for (method in f4pClass.declaredMethods) {
-                val mName: String = method.name ?: continue
-                if (Modifier.isAbstract(method.modifiers)) continue
-                try {
-                    XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val args = param.args ?: return
-                            for (a in args) {
-                                val eName = enumName(a)
-                                if (eName != null && isTargetEnumName(eName)) {
-                                    logOnce("f4p_${mName}_$eName", "[VT][ClickCtrl] f4.p.$mName($eName) -> ${param.result}")
-                                    if (param.result is Boolean && param.result == false) {
-                                        param.result = true
-                                    }
-                                }
-                            }
-                        }
-                    })
-                } catch (_: Throwable) {
-                }
-            }
+            hookUiLogger(f4pClass, "F4P")
         }
 
         // 6. Perluas daftar fitur pada model PackagesInfo$PackageInfo
@@ -265,10 +256,10 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookAllN3F(n3fClass: Class<*>) {
+    private fun hookN3FPrecise(n3fClass: Class<*>) {
         val clsName: String = n3fClass.name ?: return
-        if (!loggedKeys.add("hooked_all_$clsName")) return
-        XposedBridge.log("$TAG [VT] Hooking all boolean gates in $clsName")
+        if (!loggedKeys.add("hooked_precise_$clsName")) return
+        XposedBridge.log("$TAG [VT] Hooked $clsName (t=true, n=0, s=false)")
 
         for (method in n3fClass.declaredMethods) {
             val mName: String = method.name ?: continue
@@ -283,11 +274,55 @@ class MainHook : IXposedHookLoadPackage {
                             val eName = enumName(a)
                             if (eName != null && isTargetEnumName(eName)) {
                                 val orig = param.result
-                                logOnce("n3f_${mName}_$eName", "[VT][N3F] $clsName.$mName($eName) = $orig")
-                                if (orig is Boolean && !orig) {
-                                    param.result = true
-                                    logOnce("n3ffix_${mName}_$eName", "[VT][N3FFix] $clsName.$mName($eName) false -> true")
+                                when (mName) {
+                                    "t" -> {
+                                        if (orig is Boolean && !orig) {
+                                            param.result = true
+                                            logOnce("t_$eName", "[VT][N3F] t($eName) false -> true")
+                                        }
+                                    }
+                                    "n" -> {
+                                        if (orig is Int && orig != 0) {
+                                            param.result = 0
+                                            logOnce("n_$eName", "[VT][N3F] n($eName) $orig -> 0 (VISIBLE)")
+                                        }
+                                    }
+                                    "s" -> {
+                                        if (orig is Boolean && orig) {
+                                            param.result = false
+                                            logOnce("s_$eName", "[VT][N3F] s($eName) true -> false (ENABLED)")
+                                        }
+                                    }
+                                    else -> {
+                                        logOnce("other_${mName}_$eName", "[VT][N3FOther] $mName($eName) = $orig")
+                                    }
                                 }
+                            }
+                        }
+                    }
+                })
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hookUiLogger(clazz: Class<*>, tagLabel: String) {
+        val cName: String = clazz.name ?: return
+        for (method in clazz.declaredMethods) {
+            val mName: String = method.name ?: continue
+            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
+            if (Modifier.isAbstract(method.modifiers)) continue
+            try {
+                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val args = param.args ?: return
+                        for (a in args) {
+                            val eName = enumName(a)
+                            if (eName != null && isTargetEnumName(eName)) {
+                                logOnce(
+                                    "${tagLabel}_${mName}_$eName",
+                                    "[VT][$tagLabel] $cName.$mName($eName) -> ${param.result}"
+                                )
                             }
                         }
                     }
