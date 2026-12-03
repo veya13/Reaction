@@ -1,6 +1,5 @@
 package com.dias.vtreaction
 
-import android.view.View
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -8,7 +7,6 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 
 class MainHook : IXposedHookLoadPackage {
 
@@ -24,8 +22,6 @@ class MainHook : IXposedHookLoadPackage {
 
         private val loggedKeys = ConcurrentHashMap.newKeySet<String>()
         private val hookedClasses = ConcurrentHashMap.newKeySet<String>()
-        private val clickTraceCounter = AtomicInteger(0)
-        private val inButtonClick = ThreadLocal<Boolean>()
         private var injectingOnlyMe = false
 
         private val TARGET_UI_FEATURE_KEYS = setOf(
@@ -72,12 +68,6 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun logClick(msg: String) {
-        if (clickTraceCounter.incrementAndGet() <= 180) {
-            XposedBridge.log("$TAG $msg")
-        }
-    }
-
     private fun enumName(obj: Any?): String? {
         if (obj == null || !obj.javaClass.isEnum) return null
         return try {
@@ -91,9 +81,6 @@ class MainHook : IXposedHookLoadPackage {
         if (obj == null) return "null"
         val eName = enumName(obj)
         if (eName != null) return eName
-        if (obj is View) {
-            return "${obj.javaClass.simpleName}(id=${obj.id})"
-        }
         return obj.toString()
     }
 
@@ -112,31 +99,17 @@ class MainHook : IXposedHookLoadPackage {
         val booleanKeyClass = XposedHelpers.findClassIfExists(BOOLEAN_KEY_CLASS, cl) ?: return
         val pkgFuncKeyClass = XposedHelpers.findClassIfExists(PKG_FUNC_ENUM, cl) ?: return
 
-        val sevenBoolKeys = ArrayList<Any>()
         var onlyMeBoolKey: Any? = null
         booleanKeyClass.enumConstants?.forEach { item ->
-            if (item != null) {
-                val n = enumName(item)
-                if (n != null && n in TARGET_BOOLEAN_KEYS) {
-                    sevenBoolKeys.add(item)
-                    if (n == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU") {
-                        onlyMeBoolKey = item
-                    }
-                }
+            if (item != null && enumName(item) == "SETTINGS_SEGMENTATION_ONLY_ME_MODE_MENU") {
+                onlyMeBoolKey = item
             }
         }
 
-        val sevenFuncKeys = ArrayList<Any>()
         var onlyMeFuncKey: Any? = null
         pkgFuncKeyClass.enumConstants?.forEach { item ->
-            if (item != null) {
-                val n = enumName(item)
-                if (n != null && n in TARGET_FUNC_KEYS) {
-                    sevenFuncKeys.add(item)
-                    if (n == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME") {
-                        onlyMeFuncKey = item
-                    }
-                }
+            if (item != null && enumName(item) == "PACKAGE_AVAILABLE_FUNCTION_SHOW_ONLY_ME") {
+                onlyMeFuncKey = item
             }
         }
 
@@ -228,7 +201,7 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 4. Atur n3.f: t=true, n=0 (VISIBLE), s=false (ENABLED) + catat method lain di n3.f
+        // 4. Atur n3.f: t=true, n=0 (VISIBLE), s=false (ENABLED)
         val n3fClass = XposedHelpers.findClassIfExists("n3.f", cl)
         if (n3fClass != null) {
             hookN3FPrecise(n3fClass)
@@ -253,31 +226,39 @@ class MainHook : IXposedHookLoadPackage {
             }
         }
 
-        // 5. Hook listener klik utama floating.view.n.onClick(View)
-        val viewNClass = XposedHelpers.findClassIfExists(
-            "com.samsung.android.vtcamerasettings.floating.view.n",
+        // 5. Cetak 1-line stack trace saat ViewS.l(Feature) dipanggil untuk melihat pemanggil aslinya
+        val viewSClass = XposedHelpers.findClassIfExists(
+            "com.samsung.android.vtcamerasettings.floating.view.s",
             cl
         )
-        if (viewNClass != null) {
-            hookViewN(viewNClass)
+        if (viewSClass != null) {
+            try {
+                XposedBridge.hookAllMethods(viewSClass, "l", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val feat = formatArg(param.args?.firstOrNull())
+                        logStackSingleLine("views_l_$feat", "ViewS.l($feat)")
+                    }
+                })
+            } catch (_: Throwable) {
+            }
         }
 
-        // 6. Rekam seluruh eksekusi di floating.view.*, f4.*, s4.*, r4.*, t4.*, q4.*, b5.* selama onClick berjalan
-        val prefixes = listOf(
-            "com.samsung.android.vtcamerasettings.floating.view.",
-            "f4.",
-            "s4.",
-            "r4.",
-            "t4.",
-            "q4.",
-            "b5."
+        // 6. Hook seluruh controller efek & FloatingService lintas thread (tanpa ThreadLocal)
+        val serviceClass = XposedHelpers.findClassIfExists(
+            "com.samsung.android.vtcamerasettings.floating.FloatingService",
+            cl
         )
-        for (prefix in prefixes) {
+        if (serviceClass != null) {
+            hookAsyncController(serviceClass)
+        }
+
+        val asyncPrefixes = listOf("q4.", "b5.", "r4.", "a4.", "i4.", "t4.", "f4.", "s4.")
+        for (prefix in asyncPrefixes) {
             for (ch in 'a'..'z') {
                 val clsName = "$prefix$ch"
+                if (clsName == "s4.a" || clsName == "s4.e" || clsName == "s4.l" || clsName == "t4.f") continue
                 val clazz = XposedHelpers.findClassIfExists(clsName, cl) ?: continue
-                if (clazz == viewNClass || clazz == n3fClass) continue
-                hookClassDuringClick(clazz)
+                hookAsyncController(clazz)
             }
         }
 
@@ -302,10 +283,6 @@ class MainHook : IXposedHookLoadPackage {
                 XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val args = param.args ?: return
-                        val argsStr = args.joinToString(", ") { formatArg(it) }
-                        if (inButtonClick.get() == true) {
-                            logClick("[VT][N3FClick] $clsName.$mName($argsStr) -> ${formatArg(param.result)}")
-                        }
                         for (a in args) {
                             val eName = enumName(a)
                             if (eName != null && isTargetEnumName(eName)) {
@@ -314,12 +291,6 @@ class MainHook : IXposedHookLoadPackage {
                                     "t" -> if (orig is Boolean && !orig) param.result = true
                                     "n" -> if (orig is Int && orig != 0) param.result = 0
                                     "s" -> if (orig is Boolean && orig) param.result = false
-                                    else -> {
-                                        if (orig is Boolean && !orig) {
-                                            param.result = true
-                                            logOnce("n3f_extra_${mName}_$eName", "[VT][N3FExtraFix] $mName($eName) false -> true")
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -330,42 +301,7 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookViewN(viewNClass: Class<*>) {
-        for (method in viewNClass.declaredMethods) {
-            val mName: String = method.name ?: continue
-            if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
-            if (Modifier.isAbstract(method.modifiers)) continue
-
-            try {
-                XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (mName == "onClick") {
-                            inButtonClick.set(true)
-                            val v = param.args?.getOrNull(0) as? View
-                            logClick("[VT][TapStart] n.onClick(view=${v?.javaClass?.simpleName}, id=${v?.id})")
-                        }
-                    }
-
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        if (mName == "onClick") {
-                            logClick("[VT][TapEnd] n.onClick")
-                            inButtonClick.set(false)
-                        } else if (inButtonClick.get() == true) {
-                            val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
-                            logClick("[VT][InTap] ViewN.$mName($argsStr) -> ${formatArg(param.result)}")
-                            if (param.result is Boolean && param.result == false) {
-                                param.result = true
-                                logClick("[VT][InTapFix] ViewN.$mName false -> true")
-                            }
-                        }
-                    }
-                })
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun hookClassDuringClick(startClass: Class<*>) {
+    private fun hookAsyncController(startClass: Class<*>) {
         var curCls: Class<*>? = startClass
         while (curCls != null) {
             val cName: String = curCls.name ?: break
@@ -378,12 +314,7 @@ class MainHook : IXposedHookLoadPackage {
             }
 
             if (hookedClasses.add(cName)) {
-                val shortName: String = curCls.simpleName ?: cName
-                val pkgPrefix = if (cName.startsWith("com.samsung.android.vtcamerasettings.floating.view.")) {
-                    "fv."
-                } else {
-                    cName.substringBeforeLast('.', "") + "."
-                }
+                val shortLabel = if (cName.endsWith(".FloatingService")) "FloatingService" else cName
                 for (method in curCls.declaredMethods) {
                     val mName: String = method.name ?: continue
                     if (mName == "equals" || mName == "hashCode" || mName == "toString") continue
@@ -392,12 +323,32 @@ class MainHook : IXposedHookLoadPackage {
                     try {
                         XposedBridge.hookMethod(method, object : XC_MethodHook() {
                             override fun afterHookedMethod(param: MethodHookParam) {
-                                if (inButtonClick.get() != true) return
-                                val argsStr = param.args?.joinToString(", ") { formatArg(it) } ?: ""
-                                logClick("[VT][InTap] $pkgPrefix$shortName.$mName($argsStr) -> ${formatArg(param.result)}")
-                                if (param.result is Boolean && param.result == false) {
-                                    param.result = true
-                                    logClick("[VT][InTapFix] $pkgPrefix$shortName.$mName false -> true")
+                                val args = param.args
+                                var hasTargetEnum = false
+                                if (args != null) {
+                                    for (a in args) {
+                                        val eName = enumName(a)
+                                        if (eName != null && isTargetEnumName(eName)) {
+                                            hasTargetEnum = true
+                                            break
+                                        }
+                                    }
+                                }
+
+                                if (hasTargetEnum) {
+                                    val argsStr = args?.joinToString(", ") { formatArg(it) } ?: ""
+                                    val resStr = formatArg(param.result)
+                                    logOnce(
+                                        "ctrl_${shortLabel}_${mName}_$argsStr",
+                                        "[VT][Ctrl] $shortLabel.$mName($argsStr) -> $resStr"
+                                    )
+                                    if (param.result is Boolean && param.result == false) {
+                                        param.result = true
+                                        logOnce(
+                                            "ctrlfix_${shortLabel}_${mName}_$argsStr",
+                                            "[VT][CtrlFix] $shortLabel.$mName($argsStr) false -> true"
+                                        )
+                                    }
                                 }
                             }
                         })
@@ -407,6 +358,25 @@ class MainHook : IXposedHookLoadPackage {
             }
             curCls = curCls.superclass
         }
+    }
+
+    private fun logStackSingleLine(key: String, label: String) {
+        if (!loggedKeys.add(key)) return
+        val stack = Thread.currentThread().stackTrace
+        val parts = ArrayList<String>()
+        for (el in stack) {
+            val cls: String = el.className ?: continue
+            if (cls.startsWith("dalvik.") || cls.startsWith("java.") ||
+                cls.startsWith("de.robv.") || cls.startsWith("com.dias.") ||
+                cls.startsWith("i.LnRh.") || cls.startsWith("e2.") ||
+                cls.startsWith("c3.") || cls.startsWith("Vector_")
+            ) {
+                continue
+            }
+            parts.add("$cls.${el.methodName}(${el.lineNumber})")
+            if (parts.size >= 8) break
+        }
+        XposedBridge.log("$TAG [VT][SStack] $label: ${parts.joinToString(" <- ")}")
     }
 
     private fun hookPackageInfo(pkgInfoClass: Class<*>) {
